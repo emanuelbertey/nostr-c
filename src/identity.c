@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h> /* bcrypt.h needs its types first */
 #include <bcrypt.h>
 #endif
 
