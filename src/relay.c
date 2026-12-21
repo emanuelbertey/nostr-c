@@ -620,7 +620,7 @@ void *relay_write_loop(void *arg){
     /* Coalesce ready all-store tasks from other conns into
      * one group commit: verify finishes out of order, so a
      * single conn often releases batches of 1-4 events and
-     * LevelDB would pay a write per handful. Per-conn order
+     * the log would pay a syscall per handful. Per-conn order
      * is preserved; cross-conn order is not required. */
     write_task *extra[64]; int nextra=0,total=t->n;
     int all_store=1;

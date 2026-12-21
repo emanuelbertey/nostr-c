@@ -2,7 +2,7 @@
 #define NOSTRC_H
 /* nostrc: minimal Nostr relay library in C.
  * One shared library, libnostrc.so, with yyjson, libsecp256k1
- * and LevelDB linked in statically. */
+ * linked in statically. */
 #ifdef __cplusplus
 extern "C" {
 #endif

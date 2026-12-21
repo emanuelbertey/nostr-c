@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(nostrc C CXX)
+project(nostrc C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -16,13 +16,6 @@ set(SECP256K1_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SECP256K1_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(secp256k1)
-# LevelDB (BSD-3), static.
-FetchContent_Declare(leveldb
-  URL https://github.com/google/leveldb/archive/refs/tags/1.23.tar.gz)
-set(LEVELDB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(LEVELDB_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-set(LEVELDB_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(leveldb)
 # yyjson (MIT), static, single-file JSON parser.
 FetchContent_Declare(yyjson
   URL https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz)
@@ -44,13 +37,12 @@ add_library(nostrc SHARED
   src/event.c src/store.c src/filter.c src/query.c
   src/count.c src/neg.c src/ws.c src/server.c src/relay.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)
-target_link_libraries(nostrc PRIVATE secp256k1 leveldb yyjson)
+target_link_libraries(nostrc PRIVATE secp256k1 yyjson)
 if(WIN32)
   target_link_libraries(nostrc PRIVATE ws2_32)
-  # Embed the MinGW runtimes: the DLL must not need
-  # libstdc++-6.dll or libwinpthread-1.dll next to it.
-  target_link_options(nostrc PRIVATE
-    -static-libgcc -static-libstdc++)
+  # Embed the MinGW runtime: the DLL must not need
+  # libwinpthread-1.dll next to it.
+  target_link_options(nostrc PRIVATE -static-libgcc)
   target_link_libraries(nostrc PRIVATE
     -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
 elseif(ANDROID)

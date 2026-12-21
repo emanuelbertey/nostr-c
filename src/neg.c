@@ -59,7 +59,7 @@ static neg_set *set_build(store *s,const filter *f,const char *key,
   size_t cap=0;
   store_rdlock(s);
   /* Drive candidates from the RAM index vectors (tag, then
-   * author, then kind) instead of a LevelDB iterator: a cold
+   * author, then kind) instead of a disk iterator: a cold
    * iterator seek over many SST files, worse while compaction
    * runs after ingest, cost tens of ms to build a tiny set and
    * dominated neg_light_90 (100 sessions, first build per

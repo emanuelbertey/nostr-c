@@ -1,8 +1,7 @@
 /* REQ execution: merge RAM index vectors newest-first,
  * stop at the filter limit. The driving index is the
  * smallest candidate set among tag / author / author+kind
- * / kind / all; LevelDB is touched only on a raw-cache
- * miss. No iterator, no seek, no id hash lookup per
+ * / kind / all; raw JSON is a pointer into the log mapping. No iterator, no seek, no id hash lookup per
  * result: cursors hold meta indices directly. */
 #include "query.h"
 #include "hex.h"

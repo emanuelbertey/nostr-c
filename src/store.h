@@ -14,13 +14,10 @@ typedef struct {
   int ntags;
   int64_t expiration;
   int deleted;
-  /* Bounded RAM raw cache (store.c): copy of the raw JSON
-   * for hot events, NULL when not cached. A LevelDB get
-   * per event cost ~1 us (memtable skiplist / SST search);
-   * latest_100 paid 100 of them. */
-  char *raw_cache;
-  size_t raw_cache_len;
-  int raw_refs; /* pins held by in-flight writev batches */
+  /* Record offset+length in the append-only log: raw
+   * JSON is map[log_off+8 .. +log_len], no lookup. */
+  uint64_t log_off; /* offset of record header in the log */
+  uint32_t log_len; /* raw JSON length at log_off + 8 */
 } meta;
 
 typedef struct store store;
@@ -81,11 +78,11 @@ int store_has_expired(store *s,int64_t now);
 /* RAM index vectors of meta indices (all / tag / kind /
  * author / author+kind), maintained on insert and rebuilt
  * at open. Each vector is two newest-first runs (by
- * created_at desc, id asc, the old LevelDB index order):
+ * created_at desc, id asc):
  * a main run [0,sorted_n) and a small sorted tail
  * [sorted_n,n) merged into the main run when it grows.
- * REQ walks these directly; LevelDB is touched only on a
- * raw-cache miss. Caller holds the read lock. Deleted
+ * REQ walks these directly and raw JSON is a pointer
+ * into the log mapping. Caller holds the read lock. Deleted
  * metas stay in the vectors; check meta.deleted. */
 typedef struct {
   const int32_t *v;

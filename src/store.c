@@ -1,35 +1,37 @@
-/* Store: LevelDB persistence + in-RAM metadata and counters.
+/* Store: append-only log mapped with mmap + in-RAM
+ * metadata and counters.
  *
- * LevelDB keys. Raw is stored once, in the covering
- * created index; raw by id resolves through the RAM meta
- * (id -> created) to the c key:
- *   c<inv_created><id>             -> raw JSON (covering)
- *   x<id>                          -> pubkey (NIP-09 tombstone)
- *   v<pubkey>                      -> vanish ts (NIP-62)
- * Kind/author/tag indexes live only in RAM, rebuilt from
- * the c scan at open. They used to be LevelDB keys too,
- * but nothing ever read them: each insert paid ~6 puts
- * (measured 107 us/event of LevelDB write in fanout)
- * for indexes that were rebuilt from c anyway. Deletes
- * still remove the old k/a/t keys so pre-existing
- * databases shed them as events are deleted.
- * inv_created is big-endian (INT64_MAX - created_at), so a
- * forward scan is newest first.
- *
- * Metadata (id, pubkey, created, kind, tags) lives in RAM,
- * rebuilt from LevelDB at open. COUNT reads prebuilt counters;
- * negentropy reads the metadata array. No per-query scans of
- * raw JSON.
- */
+ * Each event is stored once as a log record:
+ *   [u32 payload len][u8 state][u8 type][u16 reserved]
+ *   [payload]
+ * Type 1 = raw event JSON, 2 = tombstone (id+pubkey),
+ * 3 = vanish (pubkey+ts). State 1 = live, 0 = deleted:
+ * deletion flips that one byte in the mapping and moves
+ * nothing; indexes skip deleted metas. RAM index vectors
+ * hold meta indices, and each meta holds the record
+ * offset+length, so fetching raw JSON is a direct pointer
+ * into the mapping, no key lookup and no raw cache.
+ * Compaction at open rewrites the log when deleted
+ * records are most of it. Metadata, counters and index
+ * vectors live in RAM, rebuilt by scanning the log. */
 #include "store.h"
 #include "hex.h"
-#include <leveldb/c.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
-#include <time.h>
+#include <errno.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* ---- small open-addressing hash map: byte key -> int64 ---- */
 typedef struct {
@@ -91,10 +93,16 @@ static void hmap_set(hmap *m,const uint8_t *key,size_t klen,int64_t val){
 typedef struct { int32_t *v; size_t n, cap, sorted_n; } idxvec;
 
 struct store {
-  leveldb_t *db;
-  leveldb_options_t *opts;
-  leveldb_readoptions_t *ropts;
-  leveldb_writeoptions_t *wopts;
+#ifdef _WIN32
+  void *fh; /* HANDLE */
+  void *mh; /* HANDLE */
+#else
+  int fd;
+#endif
+  char *map;
+  size_t map_cap;
+  size_t log_len;
+  char *dir;
   pthread_rwlock_t lock;
   meta *metas; size_t nmeta, capmeta;
   hmap by_id;        /* id -> meta index */
@@ -126,10 +134,6 @@ struct store {
   struct idslot **idset_retired; size_t idset_nretired;
   int building;      /* open-time rebuild: append, sort once */
   long total;
-  /* raw cache: FIFO eviction queue of meta indices */
-  pthread_mutex_t cache_mu;
-  size_t cache_bytes;
-  int32_t *cache_q; size_t cache_q_head, cache_q_tail, cache_q_cap;
   uint64_t version;
   int64_t min_expiration; /* smallest expiration seen, 0 = none */
 };
@@ -142,51 +146,6 @@ static void put_be32(uint8_t *p,uint32_t v){
 }
 static uint64_t inv_created(int64_t created){
   return (uint64_t)(INT64_MAX-created);
-}
-
-/* Build the index keys for a meta/event shape. cb(key,klen,is_covering) */
-typedef void (*key_cb)(void *ctx,const char *key,size_t klen,int covering);
-static void each_index_key(const uint8_t id[32],const uint8_t pub[32],
-                           int64_t created,int kind,
-                           tagv *tags,int ntags,
-                           key_cb cb,void *ctx,int legacy){
-  char key[1024];
-  /* c<inv><id> */
-  key[0]='c'; put_be64((uint8_t*)key+1,inv_created(created));
-  memcpy(key+9,id,32); cb(ctx,key,41,1);
-  if(!legacy) return; /* insert: covering key only */
-  /* k<kind><inv><id> */
-  key[0]='k'; put_be32((uint8_t*)key+1,(uint32_t)kind);
-  put_be64((uint8_t*)key+5,inv_created(created));
-  memcpy(key+13,id,32); cb(ctx,key,45,0);
-  /* a<pub><inv><id> */
-  key[0]='a'; memcpy(key+1,pub,32);
-  put_be64((uint8_t*)key+33,inv_created(created));
-  memcpy(key+41,id,32); cb(ctx,key,73,0);
-  /* t<name><value>\0<inv><id> for 1-char tag names */
-  for(int i=0;i<ntags;i++){
-    if(strlen(tags[i].name)!=1) continue;
-    size_t vl=strlen(tags[i].value);
-    if(vl>800) continue;
-    key[0]='t'; key[1]=tags[i].name[0];
-    memcpy(key+2,tags[i].value,vl);
-    key[2+vl]=0;
-    put_be64((uint8_t*)key+3+vl,inv_created(created));
-    memcpy(key+11+vl,id,32);
-    cb(ctx,key,43+vl,0);
-  }
-}
-
-typedef struct {
-  leveldb_writebatch_t *batch;
-  const char *raw; size_t rawlen;
-  int del;
-} batch_ctx;
-static void batch_cb(void *vctx,const char *key,size_t klen,int covering){
-  batch_ctx *c=vctx;
-  if(c->del) leveldb_writebatch_delete(c->batch,key,klen);
-  else if(covering) leveldb_writebatch_put(c->batch,key,klen,c->raw,c->rawlen);
-  else leveldb_writebatch_put(c->batch,key,klen,"",0);
 }
 
 static void counters_add(store *s,const meta *m,int64_t delta){
@@ -215,7 +174,7 @@ static void counters_add(store *s,const meta *m,int64_t delta){
 
 /* ---- RAM index vectors ---- */
 /* Newest-first order: created_at desc, then id asc (the
- * order the old LevelDB index keys produced). */
+ * order). */
 static int meta_order(store *s,int32_t a,int32_t b){
   const meta *ma=&s->metas[a],*mb=&s->metas[b];
   if(ma->created!=mb->created) return ma->created>mb->created?-1:1;
@@ -488,30 +447,139 @@ static int idset_contains(store *s,const uint8_t id[32]){
   return found==1;
 }
 
-/* Caller holds write lock. */
-static void meta_delete(store *s,meta *m,leveldb_writebatch_t *batch){
+/* ---- append-only log ---- */
+/* ---- log file mapping, per platform ---- */
+static int log_mkdir(const char *dir){
+#ifdef _WIN32
+  return _mkdir(dir);
+#else
+  return mkdir(dir,0755);
+#endif
+}
+static int log_open_file(store *s,const char *path,size_t *fsize){
+#ifdef _WIN32
+  HANDLE fh=CreateFileA(path,GENERIC_READ|GENERIC_WRITE,
+    FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+  if(fh==INVALID_HANDLE_VALUE) return -1;
+  LARGE_INTEGER sz;
+  if(!GetFileSizeEx(fh,&sz)){ CloseHandle(fh); return -1; }
+  s->fh=fh; s->mh=NULL;
+  *fsize=(size_t)sz.QuadPart;
+  return 0;
+#else
+  s->fd=open(path,O_CREAT|O_RDWR,0644);
+  if(s->fd<0) return -1;
+  struct stat st;
+  if(fstat(s->fd,&st)) return -1;
+  *fsize=(size_t)st.st_size;
+  return 0;
+#endif
+}
+static int log_map(store *s,size_t cap){
+#ifdef _WIN32
+  HANDLE mh=CreateFileMappingA(s->fh,NULL,PAGE_READWRITE,
+    (DWORD)(cap>>32),(DWORD)(cap&0xffffffff),NULL);
+  if(!mh) return -1;
+  char *nm=MapViewOfFile(mh,FILE_MAP_ALL_ACCESS,0,0,cap);
+  if(!nm){ CloseHandle(mh); return -1; }
+  if(s->map) UnmapViewOfFile(s->map);
+  if(s->mh) CloseHandle(s->mh);
+  s->mh=mh; s->map=nm; s->map_cap=cap;
+  return 0;
+#else
+  if(ftruncate(s->fd,(off_t)cap)) return -1;
+  char *nm=mmap(NULL,cap,PROT_READ|PROT_WRITE,MAP_SHARED,s->fd,0);
+  if(nm==MAP_FAILED) return -1;
+  if(s->map) munmap(s->map,s->map_cap);
+  s->map=nm; s->map_cap=cap;
+  madvise(s->map,cap,MADV_HUGEPAGE);
+  return 0;
+#endif
+}
+static void log_unmap(store *s){
+  if(!s->map) return;
+#ifdef _WIN32
+  FlushViewOfFile(s->map,s->log_len);
+  UnmapViewOfFile(s->map);
+  if(s->mh) CloseHandle(s->mh);
+  s->mh=NULL;
+#else
+  msync(s->map,s->log_len,MS_SYNC);
+  munmap(s->map,s->map_cap);
+#endif
+  s->map=NULL;
+}
+static void log_close_file(store *s,int truncate_to_len){
+#ifdef _WIN32
+  if(s->fh){
+    if(truncate_to_len){
+      LARGE_INTEGER pos; pos.QuadPart=(LONGLONG)s->log_len;
+      SetFilePointerEx(s->fh,pos,NULL,FILE_BEGIN);
+      SetEndOfFile(s->fh);
+    }
+    CloseHandle(s->fh);
+    s->fh=NULL;
+  }
+#else
+  if(s->fd>=0){
+    if(truncate_to_len&&ftruncate(s->fd,(off_t)s->log_len)){}
+    close(s->fd);
+    s->fd=-1;
+  }
+#endif
+}
+static int log_rename_replace(const char *from,const char *to){
+#ifdef _WIN32
+  return MoveFileExA(from,to,MOVEFILE_REPLACE_EXISTING)?0:-1;
+#else
+  return rename(from,to);
+#endif
+}
+
+#define LOG_HDR 8
+#define LOG_EVENT 1
+#define LOG_TOMBSTONE 2
+#define LOG_VANISH 3
+static int log_reserve(store *s,size_t need){
+  if(s->log_len+need<=s->map_cap) return 0;
+  size_t ncap=s->map_cap?s->map_cap:16u<<20;
+  while(ncap<s->log_len+need) ncap*=2;
+  return log_map(s,ncap);
+}
+/* Append one record; returns header offset or -1.
+ * Caller holds the write lock (or is opening). The bytes
+ * land in the mapping; writeback is the kernel's, the
+ * same durability class as the previous store with sync
+ * writes off. Close msyncs and truncates to log_len. */
+static int64_t log_append(store *s,int type,const void *payload,
+                          size_t len){
+  if(log_reserve(s,LOG_HDR+len)) return -1;
+  size_t off=s->log_len;
+  uint32_t l32=(uint32_t)len;
+  memcpy(s->map+off,&l32,4);
+  s->map[off+4]=1; /* state: live */
+  s->map[off+5]=(char)type;
+  s->map[off+6]=0; s->map[off+7]=0;
+  memcpy(s->map+off+LOG_HDR,payload,len);
+  s->log_len+=LOG_HDR+len;
+  return (int64_t)off;
+}
+
+/* Caller holds write lock. Deletion flips the state byte
+ * in the log and nothing moves. */
+static void meta_delete(store *s,meta *m){
   if(m->deleted) return;
   m->deleted=1;
   idset_mark_deleted(s,m->id);
-  if(m->raw_cache&&!__atomic_load_n(&m->raw_refs,__ATOMIC_ACQUIRE)){
-    s->cache_bytes-=m->raw_cache_len;
-    char *dead=m->raw_cache;
-    __atomic_store_n(&m->raw_cache,NULL,__ATOMIC_RELEASE);
-    m->raw_cache_len=0;
-    free(dead);
-  }
-  /* pinned: store_raw_release frees it when refs drop */
-  batch_ctx c={batch,NULL,0,1};
-  each_index_key(m->id,m->pub,m->created,m->kind,m->tags,m->ntags,batch_cb,&c,1);
+  if(s->map) s->map[m->log_off+4]=0;
   counters_add(s,m,-1);
 }
 
 static int64_t now_sec(void){ return (int64_t)time(NULL); }
 
-store *store_open(const char *dir){
+static store *store_open_internal(const char *dir,int allow_compact){
   store *s=calloc(1,sizeof(store));
   pthread_rwlock_init(&s->lock,NULL);
-  pthread_mutex_init(&s->cache_mu,NULL);
   hmap_init(&s->by_id); hmap_init(&s->coord);
   hmap_init(&s->tombstone); hmap_init(&s->vanish);
   hmap_init(&s->cnt_kind); hmap_init(&s->cnt_author);
@@ -519,73 +587,137 @@ store *store_open(const char *dir){
   hmap_init(&s->cnt_kind_tag);
   hmap_init(&s->idx_tag); hmap_init(&s->idx_kind);
   hmap_init(&s->idx_author); hmap_init(&s->idx_author_kind);
-  s->opts=leveldb_options_create();
-  leveldb_options_set_create_if_missing(s->opts,1);
-  leveldb_options_set_write_buffer_size(s->opts,256<<20);
-  leveldb_cache_t *cache=leveldb_cache_create_lru(256<<20);
-  leveldb_options_set_cache(s->opts,cache);
-  leveldb_options_set_compression(s->opts,leveldb_snappy_compression);
-  s->ropts=leveldb_readoptions_create();
-  s->wopts=leveldb_writeoptions_create();
-  leveldb_writeoptions_set_sync(s->wopts,0);
-  char *err=NULL;
-  s->db=leveldb_open(s->opts,dir,&err);
-  if(!s->db){ fprintf(stderr,"leveldb open: %s\n",err?err:"?"); free(s); return NULL; }
-  /* Rebuild RAM state: tombstones, vanish, then events. */
-  leveldb_iterator_t *it=leveldb_create_iterator(s->db,s->ropts);
-  for(leveldb_iter_seek(it,"x",1);leveldb_iter_valid(it);leveldb_iter_next(it)){
-    size_t klen; const char *k=leveldb_iter_key(it,&klen);
-    if(klen!=33||k[0]!='x') break;
-    hmap_set(&s->tombstone,(const uint8_t*)k+1,32,1);
+  s->dir=strdup(dir);
+  log_mkdir(dir);
+  char path[1024];
+  snprintf(path,sizeof path,"%s/events.log",dir);
+  size_t fsize=0;
+  if(log_open_file(s,path,&fsize)){
+    fprintf(stderr,"log open failed\n");
+    free(s); return NULL;
   }
-  for(leveldb_iter_seek(it,"v",1);leveldb_iter_valid(it);leveldb_iter_next(it)){
-    size_t klen,vlen; const char *k=leveldb_iter_key(it,&klen);
-    if(klen!=33||k[0]!='v') break;
-    const char *v=leveldb_iter_value(it,&vlen);
-    if(vlen==8){
-      uint64_t ts=0; for(int i=0;i<8;i++) ts=(ts<<8)|(uint8_t)v[i];
-      hmap_set(&s->vanish,(const uint8_t*)k+1,32,(int64_t)ts);
-    }
-  }
+  size_t cap=16u<<20;
+  while(cap<fsize) cap*=2;
+  if(log_map(s,cap)){ free(s); return NULL; }
+  /* Scan records in append order, rebuilding RAM state.
+   * A torn tail (crash mid-append) stops the scan and is
+   * overwritten by later appends. */
   s->building=1;
-  for(leveldb_iter_seek(it,"c",1);leveldb_iter_valid(it);leveldb_iter_next(it)){
-    size_t klen,vlen; const char *k=leveldb_iter_key(it,&klen);
-    if(klen!=41||k[0]!='c') break;
-    const char *v=leveldb_iter_value(it,&vlen);
-    yyjson_doc *doc=yyjson_read(v,vlen,0);
-    if(!doc) continue;
-    event ev;
-    if(event_parse(yyjson_doc_get_root(doc),&ev)==0){
-      meta *m=meta_new_slot(s);
-      meta_fill(m,&ev);
-      size_t idx=s->nmeta-1;
-      hmap_set(&s->by_id,m->id,32,(int64_t)idx);
-      counters_add(s,m,1);
-      index_add(s,m,(int32_t)idx);
-      if(m->expiration>0&&(!s->min_expiration||m->expiration<s->min_expiration))
-        s->min_expiration=m->expiration;
-      if(event_is_replaceable(m->kind)||event_is_addressable(m->kind)){
-        size_t clen; char *ck=coord_key(m->kind,m->pub,
-          event_is_addressable(m->kind)?ev.dtag:"",&clen);
-        int64_t prev=hmap_get(&s->coord,(uint8_t*)ck,clen,-1);
-        if(prev<0) hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx);
-        else {
-          meta *pm=&s->metas[prev];
-          if(m->created>pm->created||
-             (m->created==pm->created&&memcmp(m->id,pm->id,32)<0)){
-            pm->deleted=1; counters_add(s,pm,-1);
-            hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx);
-          } else { m->deleted=1; counters_add(s,m,-1); }
-        }
-        free(ck);
+  size_t off=0, garbage=0;
+  while(off+LOG_HDR<=fsize){
+    uint32_t len; memcpy(&len,s->map+off,4);
+    int state=(uint8_t)s->map[off+4];
+    int type=(uint8_t)s->map[off+5];
+    if(len>64u<<20||off+LOG_HDR+len>fsize) break;
+    const char *payload=s->map+off+LOG_HDR;
+    if(type==LOG_TOMBSTONE&&len==64){
+      hmap_set(&s->tombstone,(const uint8_t*)payload,32,1);
+      int64_t idx=hmap_get(&s->by_id,(const uint8_t*)payload,32,-1);
+      if(idx>=0&&!s->metas[idx].deleted){
+        s->metas[idx].deleted=1;
+        counters_add(s,&s->metas[idx],-1);
       }
-      event_free(&ev);
-    }
-    yyjson_doc_free(doc);
+      garbage+=LOG_HDR+len;
+    } else if(type==LOG_VANISH&&len==40){
+      uint64_t ts=0;
+      for(int i=0;i<8;i++) ts=(ts<<8)|(uint8_t)payload[32+i];
+      int64_t prev=hmap_get(&s->vanish,(const uint8_t*)payload,32,0);
+      if((int64_t)ts>prev)
+        hmap_set(&s->vanish,(const uint8_t*)payload,32,(int64_t)ts);
+      for(size_t i=0;i<s->nmeta;i++){
+        meta *m=&s->metas[i];
+        if(!m->deleted&&!memcmp(m->pub,payload,32)&&
+           m->created<=(int64_t)ts){
+          m->deleted=1; counters_add(s,m,-1);
+        }
+      }
+      garbage+=LOG_HDR+len;
+    } else if(type==LOG_EVENT){
+      yyjson_doc *doc=yyjson_read(payload,len,0);
+      if(doc){
+        event ev;
+        if(event_parse(yyjson_doc_get_root(doc),&ev)==0){
+          meta *m=meta_new_slot(s);
+          meta_fill(m,&ev);
+          m->log_off=off; m->log_len=len;
+          size_t idx=s->nmeta-1;
+          hmap_set(&s->by_id,m->id,32,(int64_t)idx);
+          index_add(s,m,(int32_t)idx);
+          if(state==0){
+            m->deleted=1;
+            garbage+=LOG_HDR+len;
+          } else {
+            counters_add(s,m,1);
+            if(m->expiration>0&&
+               (!s->min_expiration||m->expiration<s->min_expiration))
+              s->min_expiration=m->expiration;
+            if(event_is_replaceable(m->kind)||
+               event_is_addressable(m->kind)){
+              size_t clen; char *ck=coord_key(m->kind,m->pub,
+                event_is_addressable(m->kind)?ev.dtag:"",&clen);
+              int64_t prev=hmap_get(&s->coord,(uint8_t*)ck,clen,-1);
+              if(prev<0||s->metas[prev].deleted)
+                hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx);
+              else {
+                meta *pm=&s->metas[prev];
+                if(m->created>pm->created||
+                   (m->created==pm->created&&
+                    memcmp(m->id,pm->id,32)<0)){
+                  pm->deleted=1; counters_add(s,pm,-1);
+                  s->map[pm->log_off+4]=0;
+                  garbage+=LOG_HDR+pm->log_len;
+                  hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx);
+                } else {
+                  m->deleted=1; counters_add(s,m,-1);
+                  s->map[m->log_off+4]=0;
+                  garbage+=LOG_HDR+len;
+                }
+              }
+              free(ck);
+            }
+          }
+          event_free(&ev);
+        }
+        yyjson_doc_free(doc);
+      }
+    } else break;
+    off+=LOG_HDR+len;
   }
-  leveldb_iter_destroy(it);
-  /* Sort every RAM index vector once; inserts after this
-   * maintain order through the sorted tail. */
+  s->log_len=off;
+  /* Compaction: deleted records are most of the log.
+   * Rewrite live events plus tombstone/vanish records to
+   * a fresh log, then rescan it. Runs at open only, so
+   * no reader can hold a pointer into the old mapping. */
+  if(allow_compact&&off>(16u<<20)&&garbage*2>off){
+    char tmp[1024];
+    snprintf(tmp,sizeof tmp,"%s/events.log.tmp",dir);
+    FILE *tf=fopen(tmp,"wb");
+    if(tf){
+      for(size_t i=0;i<s->nmeta;i++){
+        meta *m=&s->metas[i];
+        if(m->deleted) continue;
+        if(fwrite(s->map+m->log_off,1,LOG_HDR+m->log_len,tf)!=LOG_HDR+m->log_len) break;
+      }
+      for(size_t o=0;o+LOG_HDR<=off;){
+        uint32_t len; memcpy(&len,s->map+o,4);
+        int type=(uint8_t)s->map[o+5];
+        if(type!=LOG_EVENT)
+          if(fwrite(s->map+o,1,LOG_HDR+len,tf)!=LOG_HDR+len) break;
+        o+=LOG_HDR+len;
+      }
+      fflush(tf);
+#ifndef _WIN32
+      fsync(fileno(tf));
+#endif
+      fclose(tf);
+      log_unmap(s);
+      log_close_file(s,0);
+      log_rename_replace(tmp,path);
+      /* Reopen from scratch; the old shell's RAM state is
+       * leaked, bounded by this rare compaction. */
+      return store_open_internal(dir,0);
+    }
+  }
   idxvec_sort(s,&s->idx_all);
   for(size_t i=0;i<s->nvecs;i++) idxvec_sort(s,&s->vecs[i]);
   for(size_t i=0;i<s->nmeta;i++){
@@ -595,10 +727,15 @@ store *store_open(const char *dir){
   s->building=0;
   return s;
 }
+store *store_open(const char *dir){
+  return store_open_internal(dir,1);
+}
 
 void store_close(store *s){
   if(!s) return;
-  leveldb_close(s->db);
+  log_unmap(s);
+  log_close_file(s,1);
+  free(s->dir);
   free(s);
 }
 long store_count(store *s){
@@ -628,18 +765,12 @@ int store_has_id(store *s,const uint8_t id[32]){
   /* Lock-free: see idset comment in struct store. */
   return idset_contains(s,id);
 }
-/* RAM raw cache budget: 128 MB. At 32 MB exact_ids_100
- * (100 random ids over ~165 MB of raw in the 100k bench)
- * hit ~20% and paid a ~3.6 us LevelDB get per event;
- * 128 MB measured get_raw 318 -> ~200 us per 100 and
- * exact_ids_100 ~1,660 -> ~2,900/s warm in relay-bench.
- * 192 MB measured no better. Populated on insert and on
- * query misses; FIFO budget bounds RAM either way. */
-#define RAW_CACHE_BUDGET (128u<<20)
-/* Caller holds the read lock (meta lookup). Borrowed raw
- * is pinned: eviction and deletion skip pinned entries,
- * so a writev batch can point iovecs straight at the
- * cache entry with zero copies on a hit. */
+/* Borrowed raw points straight into the log mapping at
+ * the meta's offset: no lookup, no copy, no cache to
+ * miss. Caller holds the read lock, which also keeps the
+ * mapping stable against a grow remap under the write
+ * lock. pin is the meta index; release is a no-op for
+ * pinned borrows and frees owned copies (pin < 0). */
 const char *store_get_raw_borrow(store *s,const uint8_t id[32],
                                  size_t *len,int32_t *pin){
   *pin=-1;
@@ -647,128 +778,24 @@ const char *store_get_raw_borrow(store *s,const uint8_t id[32],
   if(!cm) return NULL;
   return store_get_raw_borrow_idx(s,(int32_t)(cm-s->metas),len,pin);
 }
-/* cache_mu held. Adopt owned buffer v as m's cache entry
- * with FIFO eviction skipping pinned entries. Returns 1
- * when adopted (caller must not free v). */
-static int cache_adopt_locked(store *s,meta *m,int32_t idx,
-                              char *v,size_t len){
-  if(m->deleted||m->raw_cache) return 0;
-  size_t scan=s->cache_q_tail-s->cache_q_head;
-  while(s->cache_bytes+len>RAW_CACHE_BUDGET&&scan--){
-    int32_t victim=s->cache_q[s->cache_q_head++];
-    if(victim<0||(size_t)victim>=s->nmeta) continue;
-    meta *vm=&s->metas[victim];
-    if(!vm->raw_cache) continue;
-    if(__atomic_load_n(&vm->raw_refs,__ATOMIC_ACQUIRE)){
-      if(s->cache_q_tail==s->cache_q_cap){
-        s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
-        s->cache_q=realloc(s->cache_q,
-                            s->cache_q_cap*sizeof(int32_t));
-      }
-      s->cache_q[s->cache_q_tail++]=victim;
-      continue;
-    }
-    s->cache_bytes-=vm->raw_cache_len;
-    char *dead=vm->raw_cache;
-    __atomic_store_n(&vm->raw_cache,NULL,__ATOMIC_RELEASE);
-    vm->raw_cache_len=0;
-    free(dead);
-  }
-  if(s->cache_q_head==s->cache_q_tail)
-    s->cache_q_head=s->cache_q_tail=0;
-  if(s->cache_bytes+len>RAW_CACHE_BUDGET) return 0;
-  m->raw_cache=v; m->raw_cache_len=len;
-  s->cache_bytes+=len;
-  if(s->cache_q_tail==s->cache_q_cap){
-    if(s->cache_q_head>0){
-      memmove(s->cache_q,s->cache_q+s->cache_q_head,
-              (s->cache_q_tail-s->cache_q_head)*sizeof(int32_t));
-      s->cache_q_tail-=s->cache_q_head; s->cache_q_head=0;
-    } else {
-      s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
-      s->cache_q=realloc(s->cache_q,
-                          s->cache_q_cap*sizeof(int32_t));
-    }
-  }
-  s->cache_q[s->cache_q_tail++]=idx;
-  return 1;
-}
 const char *store_get_raw_borrow_idx(store *s,int32_t idx,
                                      size_t *len,int32_t *pin){
   *pin=-1;
   if(idx<0||(size_t)idx>=s->nmeta) return NULL;
   meta *m=&s->metas[idx];
   if(m->deleted) return NULL;
-  const uint8_t *id=m->id;
-  /* Lock-free cache hit: pin with an atomic refcount and
-   * recheck the pointer. Eviction (cache_mu held) only
-   * frees entries with zero refs and NULLs the pointer
-   * before freeing, so a borrower that loses the race
-   * sees the NULL, drops its ref and never touches the
-   * freed bytes. The mutex version paid 200 lock/unlock
-   * per 100-event query and one descheduled holder made
-   * a 43 ms convoy: that was the REQ p99 tail. */
-  {
-    char *raw=__atomic_load_n(&m->raw_cache,__ATOMIC_ACQUIRE);
-    if(raw){
-      __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
-      if(__atomic_load_n(&m->raw_cache,__ATOMIC_ACQUIRE)==raw){
-        *len=m->raw_cache_len; *pin=idx;
-        return raw;
-      }
-      __atomic_sub_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
-    }
-  }
-  char key[41]; key[0]='c';
-  put_be64((uint8_t*)key+1,inv_created(m->created));
-  memcpy(key+9,id,32);
-  char *err=NULL;
-  char *v=leveldb_get(s->db,s->ropts,key,41,len,&err);
-  if(err) free(err);
-  if(!v) return NULL;
-  if(*len>=RAW_CACHE_BUDGET) return v; /* owned, pin=-1 */
-  pthread_mutex_lock(&s->cache_mu);
-  if(m->raw_cache){ /* another thread cached it first */
-    __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
-    *len=m->raw_cache_len; *pin=idx;
-    const char *raw=m->raw_cache;
-    pthread_mutex_unlock(&s->cache_mu);
-    free(v);
-    return raw;
-  }
-  if(cache_adopt_locked(s,m,idx,v,*len)){
-    __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
-    *pin=idx;
-    pthread_mutex_unlock(&s->cache_mu);
-    return v;
-  }
-  pthread_mutex_unlock(&s->cache_mu);
-  return v; /* owned, pin=-1 */
+  *len=m->log_len;
+  *pin=idx;
+  return s->map+m->log_off+LOG_HDR;
 }
 void store_raw_release(store *s,const char *raw,int32_t pin){
-  if(pin<0){ free((void*)raw); return; }
-  if((size_t)pin>=s->nmeta) return;
-  meta *m=&s->metas[pin];
-  int refs=__atomic_sub_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
-  if(refs==0&&m->deleted){
-    /* rare: take the mutex and free if still ours */
-    pthread_mutex_lock(&s->cache_mu);
-    if(!__atomic_load_n(&m->raw_refs,__ATOMIC_ACQUIRE)&&
-       m->deleted&&m->raw_cache){
-      s->cache_bytes-=m->raw_cache_len;
-      char *dead=m->raw_cache;
-      __atomic_store_n(&m->raw_cache,NULL,__ATOMIC_RELEASE);
-      m->raw_cache_len=0;
-      free(dead);
-    }
-    pthread_mutex_unlock(&s->cache_mu);
-  }
+  (void)s;
+  if(pin<0) free((void*)raw);
 }
 char *store_get_raw(store *s,const uint8_t id[32],size_t *len){
   int32_t pin;
   const char *raw=store_get_raw_borrow(s,id,len,&pin);
   if(!raw) return NULL;
-  if(pin<0) return (char*)raw;
   char *copy=malloc(*len);
   memcpy(copy,raw,*len);
   store_raw_release(s,raw,pin);
@@ -806,8 +833,8 @@ int store_has_expired(store *s,int64_t now){
   return s->min_expiration>0 && s->min_expiration<=now;
 }
 
-/* NIP-09 / NIP-62 side effects, write lock held, batch open. */
-static void apply_deletion(store *s,const event *ev,leveldb_writebatch_t *batch){
+/* NIP-09 / NIP-62 side effects, write lock held. */
+static void apply_deletion(store *s,const event *ev){
   for(int i=0;i<ev->ntags;i++){
     if(!strcmp(ev->tags[i].name,"e")){
       uint8_t target[32];
@@ -817,12 +844,13 @@ static void apply_deletion(store *s,const event *ev,leveldb_writebatch_t *batch)
       if(idx>=0){
         meta *m=&s->metas[idx];
         if(!m->deleted&&!memcmp(m->pub,ev->pub,32))
-          meta_delete(s,m,batch);
+          meta_delete(s,m);
       }
       /* Tombstone so the event cannot come back. */
       hmap_set(&s->tombstone,target,32,1);
-      char key[33]; key[0]='x'; memcpy(key+1,target,32);
-      leveldb_writebatch_put(batch,key,33,(const char*)ev->pub,32);
+      uint8_t rec[64];
+      memcpy(rec,target,32); memcpy(rec+32,ev->pub,32);
+      log_append(s,LOG_TOMBSTONE,rec,64);
     } else if(!strcmp(ev->tags[i].name,"a")){
       /* kind:pubkey:d coordinate */
       int kind; char pubhex[65]; const char *d="";
@@ -838,7 +866,7 @@ static void apply_deletion(store *s,const event *ev,leveldb_writebatch_t *batch)
            &&!memcmp(pub,ev->pub,32)){
           size_t clen; char *ck=coord_key(kind,pub,d,&clen);
           int64_t idx=hmap_get(&s->coord,(uint8_t*)ck,clen,-1);
-          if(idx>=0) meta_delete(s,&s->metas[idx],batch);
+          if(idx>=0) meta_delete(s,&s->metas[idx]);
           free(ck);
         }
       }
@@ -846,25 +874,25 @@ static void apply_deletion(store *s,const event *ev,leveldb_writebatch_t *batch)
     }
   }
 }
-static void apply_vanish(store *s,const event *ev,leveldb_writebatch_t *batch){
+static void apply_vanish(store *s,const event *ev){
   int64_t prev=hmap_get(&s->vanish,ev->pub,32,0);
   if(ev->created>prev){
     hmap_set(&s->vanish,ev->pub,32,ev->created);
-    char key[33]; key[0]='v'; memcpy(key+1,ev->pub,32);
-    char val[8]; put_be64((uint8_t*)val,(uint64_t)ev->created);
-    leveldb_writebatch_put(batch,key,33,val,8);
+    uint8_t rec[40];
+    memcpy(rec,ev->pub,32);
+    put_be64(rec+32,(uint64_t)ev->created);
+    log_append(s,LOG_VANISH,rec,40);
   }
   for(size_t i=0;i<s->nmeta;i++){
     meta *m=&s->metas[i];
     if(!m->deleted&&!memcmp(m->pub,ev->pub,32)&&m->created<=ev->created)
-      meta_delete(s,m,batch);
+      meta_delete(s,m);
   }
 }
 
-/* Write lock held, batch open; caller writes the batch. */
+/* Write lock held. */
 static enum insert_result insert_locked(store *s,const event *ev,
-                                const char *raw,size_t rawlen,
-                                leveldb_writebatch_t *batch){
+                                const char *raw,size_t rawlen){
   enum insert_result res=INS_INSERTED;
   if(hmap_get(&s->tombstone,ev->id,32,0)){ res=INS_REJECTED; goto out; }
   int64_t vanish_ts=hmap_get(&s->vanish,ev->pub,32,0);
@@ -891,39 +919,25 @@ static enum insert_result insert_locked(store *s,const event *ev,
         free(ck);
         res=INS_SUPERSEDED; goto out;
       }
-      meta_delete(s,pm,batch);
+      meta_delete(s,pm);
     }
   }
-  batch_ctx c={batch,raw,rawlen,0};
-  each_index_key(ev->id,ev->pub,ev->created,ev->kind,ev->tags,ev->ntags,
-                 batch_cb,&c,0);
+  int64_t off=log_append(s,LOG_EVENT,raw,rawlen);
+  if(off<0){ res=INS_REJECTED; goto out; }
   meta *m=meta_new_slot(s);
   meta_fill(m,ev);
+  m->log_off=(uint64_t)off;
+  m->log_len=(uint32_t)rawlen;
   size_t idx=s->nmeta-1;
   hmap_set(&s->by_id,m->id,32,(int64_t)idx);
   idset_add(s,m->id);
   if(ck){ hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx); free(ck); }
   counters_add(s,m,1);
   index_add(s,m,(int32_t)idx);
-  /* Populate the raw cache on insert: a cold LevelDB get
-   * measured 43.9 ms once (compaction / cold SST), which
-   * is the whole p99 tail of latest/author/exact_ids.
-   * The raw is already in memory here; adopting a copy
-   * costs a memcpy and keeps REQ off LevelDB. FIFO
-   * budget still bounds RAM, so bulk gift-wrap ingest
-   * only rotates the cache, never grows it. */
-  if(rawlen<RAW_CACHE_BUDGET){
-    char *copy=malloc(rawlen);
-    memcpy(copy,raw,rawlen);
-    pthread_mutex_lock(&s->cache_mu);
-    if(!cache_adopt_locked(s,m,(int32_t)idx,copy,rawlen))
-      free(copy);
-    pthread_mutex_unlock(&s->cache_mu);
-  }
   if(m->expiration>0&&(!s->min_expiration||m->expiration<s->min_expiration))
     s->min_expiration=m->expiration;
-  if(ev->kind==5) apply_deletion(s,ev,batch);
-  if(ev->kind==62) apply_vanish(s,ev,batch);
+  if(ev->kind==5) apply_deletion(s,ev);
+  if(ev->kind==62) apply_vanish(s,ev);
 out:
   return res;
 }
@@ -935,23 +949,22 @@ enum insert_result store_insert(store *s,const event *ev,
   return item.res;
 }
 
-/* Group commit: many events, one lock, one LevelDB write.
- * Sequential semantics inside the batch are preserved. */
+/* Group commit: many events, one lock, sequential
+ * semantics inside the batch preserved. Appends land in
+ * the mapping; no per-batch write syscall. */
 void store_insert_batch(store *s,insert_item *items,int n){
   pthread_rwlock_wrlock(&s->lock);
-  leveldb_writebatch_t *batch=leveldb_writebatch_create();
+  /* Reserve once for the whole batch so the mapping does
+   * not remap mid-batch. */
+  size_t need=0;
+  for(int i=0;i<n;i++) need+=LOG_HDR+items[i].rawlen+64;
+  log_reserve(s,need);
   int wrote=0;
   for(int i=0;i<n;i++){
     items[i].res=insert_locked(s,items[i].ev,items[i].raw,
-                               items[i].rawlen,batch);
+                               items[i].rawlen);
     if(items[i].res==INS_INSERTED) wrote=1;
   }
-  if(wrote){
-    char *err=NULL;
-    leveldb_write(s->db,s->wopts,batch,&err);
-    if(err){ fprintf(stderr,"leveldb write: %s\n",err); free(err); }
-    s->version++;
-  }
-  leveldb_writebatch_destroy(batch);
+  if(wrote) s->version++;
   pthread_rwlock_unlock(&s->lock);
 }

@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # ANDROID_STL=c++_static embeds the C++ runtime (used
-      # by LevelDB) inside libnostrc.so, so the library has
+      # inside libnostrc.so, so the library has
       # no libc++_shared.so dependency on the device.
       - name: Configure with the NDK
         run: |
