@@ -28,6 +28,13 @@ int event_parse(yyjson_val *obj, event *ev);
 void event_free(event *ev);
 /* Verify id hash and Schnorr signature. 0 ok, -1 invalid. */
 int event_verify(yyjson_val *obj, const event *ev);
+/* Split verify: id hash check (cheap) and Schnorr check
+ * (the expensive stage). Duplicate events only need the
+ * id check: the id commits to content, pubkey and tags,
+ * so a matching id hash means this exact event is the
+ * one already stored with a valid signature. */
+int event_check_id(yyjson_val *obj, const event *ev);
+int event_verify_sig(const event *ev);
 const char *event_tag_value(const event *ev, const char *name);
 int event_is_ephemeral(int kind);
 int event_is_replaceable(int kind);

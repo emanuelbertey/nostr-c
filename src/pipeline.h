@@ -17,7 +17,8 @@ enum job_action {
   ACT_STORE=0,  /* verified, insert via group commit */
   ACT_REJECT,   /* verified shape, send OK false */
   ACT_EPHEMERAL,/* fanout only, no store */
-  ACT_NOTICE    /* malformed, send NOTICE */
+  ACT_NOTICE,   /* malformed, send NOTICE */
+  ACT_DUPLICATE /* id already stored, OK duplicate */
 };
 typedef struct job {
   conn *c;

@@ -256,12 +256,46 @@ static void prepare_event(job *j){
     snprintf(j->reason,sizeof j->reason,"invalid: missing event");
     yyjson_doc_free(doc); return;
   }
+  /* Duplicate fast path, light parse: claimed id in the
+   * RAM index, then id-hash check over the yyjson tree
+   * (no tag allocation, no Schnorr, no raw copy). The id
+   * hash commits to content, pubkey and tags, so a stored
+   * id with a matching hash is this exact event, already
+   * stored with a valid signature; a forged signature on
+   * a duplicate changes nothing stored. Anything that
+   * does not line up falls through to the full path. */
+  {
+    yyjson_val *idv=yyjson_obj_get(obj,"id");
+    yyjson_val *pubv=yyjson_obj_get(obj,"pubkey");
+    yyjson_val *createdv=yyjson_obj_get(obj,"created_at");
+    yyjson_val *kindv=yyjson_obj_get(obj,"kind");
+    event light; memset(&light,0,sizeof light);
+    light.expiration=-1; light.dtag="";
+    if(yyjson_is_str(idv)&&yyjson_is_str(pubv)&&
+       yyjson_is_int(createdv)&&yyjson_is_int(kindv)&&
+       !hex_decode(yyjson_get_str(idv),yyjson_get_len(idv),light.id,32)&&
+       store_has_id(j->c->relay->store,light.id)&&
+       !hex_decode(yyjson_get_str(pubv),yyjson_get_len(pubv),light.pub,32)){
+      light.created=yyjson_get_sint(createdv);
+      light.kind=(int)yyjson_get_sint(kindv);
+      if(!event_check_id(obj,&light)){
+        j->ev=light; j->ev_valid=1;
+        j->action=ACT_DUPLICATE;
+        yyjson_doc_free(doc); return;
+      }
+    }
+  }
   if(event_parse(obj,&j->ev)){
     j->action=ACT_NOTICE;
     snprintf(j->reason,sizeof j->reason,"invalid: malformed event");
     yyjson_doc_free(doc); return;
   }
   j->ev_valid=1;
+  if(event_check_id(obj,&j->ev)){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
+    yyjson_doc_free(doc); return;
+  }
   const char *brace=strchr(j->msg,'{');
   if(brace){
     size_t rawlen=j->len-(brace-j->msg);
@@ -269,7 +303,7 @@ static void prepare_event(job *j){
     j->raw=malloc(rawlen); memcpy(j->raw,brace,rawlen);
     j->rawlen=rawlen;
   }
-  if(event_verify(obj,&j->ev)){
+  if(event_verify_sig(&j->ev)){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
   } else if(j->ev.is_protected){
@@ -409,7 +443,9 @@ static void write_task_run(nostrc_relay *r,write_task *t){
         last_seq=seg[i]->seq;
       }
     } else {
-      if(j->action==ACT_REJECT) send_ok(c,j->ev.id,0,j->reason);
+      if(j->action==ACT_DUPLICATE)
+        send_ok(c,j->ev.id,1,"duplicate: already have this event");
+      else if(j->action==ACT_REJECT) send_ok(c,j->ev.id,0,j->reason);
       else if(j->action==ACT_EPHEMERAL){
         relay_fanout(r,&j->ev,j->raw,j->rawlen);
         send_ok(c,j->ev.id,1,"");

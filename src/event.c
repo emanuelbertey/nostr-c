@@ -117,7 +117,7 @@ void nostrc_secp_init(void){
   nostrc_secp_context=secp256k1_context_create(SECP256K1_CONTEXT_VERIFY);
 }
 
-int event_verify(yyjson_val *obj,const event *ev){
+int event_check_id(yyjson_val *obj,const event *ev){
   /* id = sha256([0,pubkey,created_at,kind,tags,content]) */
   buf b; buf_init(&b);
   char pubhex[65]; hex_encode(ev->pub,32,pubhex);
@@ -144,10 +144,17 @@ int event_verify(yyjson_val *obj,const event *ev){
   buf_json_string(&b,yyjson_get_str(content),yyjson_get_len(content));
   buf_addc(&b,']');
   uint8_t hash[32]; sha256(b.p,b.len,hash); buf_free(&b);
-  if(memcmp(hash,ev->id,32)) return -1;
+  return memcmp(hash,ev->id,32)?-1:0;
+}
+int event_verify_sig(const event *ev){
   secp256k1_xonly_pubkey xonly;
   if(!secp256k1_xonly_pubkey_parse(secp_ctx(),&xonly,ev->pub)) return -1;
   if(!secp256k1_schnorrsig_verify(secp_ctx(),ev->sig,ev->id,32,&xonly))
     return -1;
   return 0;
+}
+
+int event_verify(yyjson_val *obj,const event *ev){
+  if(event_check_id(obj,ev)) return -1;
+  return event_verify_sig(ev);
 }
