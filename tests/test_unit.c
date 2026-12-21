@@ -30,8 +30,8 @@ static char *read_file(const char *path,size_t *len){
 
 static int sink_count=0;
 static void counting_sink(void *ctx,const uint8_t id[32],
-                          const char *raw,size_t rawlen){
-  (void)ctx;(void)id;(void)raw;(void)rawlen;
+                          const char *raw,size_t rawlen,int32_t pin){
+  (void)ctx;(void)id;(void)raw;(void)rawlen;(void)pin;
   sink_count++;
 }
 
