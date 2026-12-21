@@ -19,7 +19,9 @@ enum job_action {
   ACT_EPHEMERAL,/* fanout only, no store */
   ACT_NOTICE,   /* malformed, send NOTICE */
   ACT_DUPLICATE, /* id already stored, OK duplicate */
-  ACT_AUTH_REJECT /* AUTH challenge + OK auth-required */
+  ACT_AUTH_REJECT, /* AUTH challenge + OK auth-required */
+  ACT_CONSUMED  /* consumed by the relay (NIP-43 join/leave):
+                 * OK true with reason, no store, no fanout */
 };
 typedef struct job {
   conn *c;

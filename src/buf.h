@@ -16,4 +16,14 @@ static inline void buf_add(buf *b,const void *d,size_t n){
 }
 static inline void buf_adds(buf *b,const char *s){buf_add(b,s,strlen(s));}
 static inline void buf_addc(buf *b,char c){buf_reserve(b,1);b->p[b->len++]=c;}
+/* Append s escaped for a JSON string body (no quotes).
+ * Control characters become spaces: enough for relay
+ * notices and management replies. */
+static inline void buf_json_escape(buf *b,const char *s){
+  for(;*s;s++){
+    if(*s=='"'||*s=='\\') buf_addc(b,'\\');
+    if((unsigned char)*s<0x20) buf_addc(b,' ');
+    else buf_addc(b,*s);
+  }
+}
 #endif

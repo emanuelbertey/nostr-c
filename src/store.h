@@ -33,6 +33,8 @@ enum insert_result {
 store *store_open(const char *dir);
 void store_close(store *s);
 long store_count(store *s);
+/* Delete one stored event by id (NIP-86 banevent). */
+void store_delete_id(store *s,const uint8_t id[32]);
 uint64_t store_version(store *s);
 
 /* Insert a verified event. raw is the event object bytes.

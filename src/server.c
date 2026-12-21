@@ -5,7 +5,9 @@
  * thread each. HTTP NIP-11 and WebSocket upgrade share
  * the port. */
 #include "server.h"
+#include "admin.h"
 #include "buf.h"
+#include "identity.h"
 #include "pow.h"
 #include "httpauth.h"
 #include "ws.h"
@@ -27,25 +29,47 @@
 #endif
 #include <time.h>
 
-/* Built once: limitation.min_pow_difficulty reflects the
- * configured NIP-13 minimum (0 when none is set). */
-static const char *nip11_json(void){
-  static char json[1024];
-  static volatile int built=0;
-  if(!built){
-    snprintf(json,sizeof json,
-      "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
-      "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
-      "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,42,45,46,47,50,51,52,53,54,55,56,57,58,59,60,61,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,87,88,89,90,92,94,96,98,99],"
-      "\"limitation\":{\"max_message_length\":262144,"
-      "\"max_subscriptions\":200,\"max_filters\":50,"
-      "\"max_limit\":5000,\"min_pow_difficulty\":%d,"
-      "\"auth_required\":false}}",
-      pow_min_difficulty());
-    __sync_synchronize();
-    built=1;
+/* Built per request: name/description/icon can change
+ * through the NIP-86 RPC, and limitation.min_pow_difficulty
+ * reflects the configured NIP-13 minimum (0 when none).
+ * Caller frees. */
+static char *nip11_json(void){
+  char *name=admin_info("name");
+  char *desc=admin_info("description");
+  char *icon=admin_info("icon");
+  char pubhex[65]="";
+  if(identity_ready()) identity_pubkey_hex(pubhex);
+  buf b; buf_init(&b);
+  buf_adds(&b,"{\"name\":\"");
+  buf_json_escape(&b,name?name:"nostr+c");
+  buf_adds(&b,"\",\"description\":\"");
+  buf_json_escape(&b,desc?desc:"minimal Nostr relay in C");
+  buf_addc(&b,'"');
+  if(icon){
+    buf_adds(&b,",\"icon\":\"");
+    buf_json_escape(&b,icon);
+    buf_addc(&b,'"');
   }
-  return json;
+  if(pubhex[0]){
+    buf_adds(&b,",\"pubkey\":\"");
+    buf_adds(&b,pubhex);
+    buf_adds(&b,"\",\"self\":\"");
+    buf_adds(&b,pubhex);
+    buf_addc(&b,'"');
+  }
+  char tail[640];
+  snprintf(tail,sizeof tail,
+    ",\"software\":\"nostr+c\",\"version\":\"0.1.0\","
+    "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,42,43,45,46,47,50,51,52,53,54,55,56,57,58,59,60,61,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,86,87,88,89,90,92,94,96,98,99],"
+    "\"limitation\":{\"max_message_length\":262144,"
+    "\"max_subscriptions\":200,\"max_filters\":50,"
+    "\"max_limit\":5000,\"min_pow_difficulty\":%d,"
+    "\"auth_required\":false}}",
+    pow_min_difficulty());
+  buf_adds(&b,tail);
+  buf_addc(&b,0);
+  free(name); free(desc); free(icon);
+  return b.p;
 }
 
 void conn_ref(conn *c){ __sync_fetch_and_add(&c->refs,1); }
@@ -310,6 +334,7 @@ static void conn_cleanup(conn *c){
   if(*pp) *pp=c->next_all;
   pthread_mutex_unlock(&r->conns_mu);
   auth_conn_free(c);
+  free(c->invite_event);
   buf_free(&c->out);
   buf_free(&c->spare);
   buf_free(&c->in);
@@ -328,6 +353,35 @@ static int conn_process_http(conn *c){
   size_t hlen=(end+4)-c->in.p;
   char saved=c->in.p[hlen-2];
   c->in.p[hlen-2]=0;
+  /* NIP-86 blockip: a blocked address gets in neither
+   * over HTTP nor WebSocket. Behind a local reverse proxy
+   * the peer is always loopback, so the real address is
+   * taken from X-Forwarded-For only then. */
+  {
+    char xff[256]="";
+    const char *ip=c->ip;
+    if((!strcmp(ip,"127.0.0.1")||!strcmp(ip,"::1"))&&
+       header_value(c->in.p,"X-Forwarded-For",xff,sizeof xff)){
+      char *comma=strchr(xff,',');
+      if(comma) *comma=0;
+      ip=xff;
+    }
+    if(admin_ip_blocked(ip)){
+      c->in.p[hlen-2]=saved;
+      const char *reply=
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+      pthread_mutex_lock(&c->write_mu);
+      out_add_locked(c,reply,strlen(reply));
+      pthread_mutex_unlock(&c->write_mu);
+      c->state=2;
+      c->close_after_flush=1;
+      conn_mark_dirty(c);
+      memmove(c->in.p,c->in.p+hlen,c->in.len-hlen);
+      c->in.len-=hlen;
+      return 0;
+    }
+  }
   char upgrade[128],key[256];
   const char *up=header_value(c->in.p,"Upgrade",upgrade,sizeof upgrade);
   int is_ws=up&&strcasestr(up,"websocket")&&
@@ -367,22 +421,28 @@ static int conn_process_http(conn *c){
     conn_mark_dirty(c);
     c->state=1;
   } else if(is_rpc){
-    char json[512];
+    /* List replies can be long: heap buffer, not stack. */
+    size_t cap=262144;
+    char *json=malloc(cap);
     int status=httpauth_rpc(method,target,host,auth,
-                            c->in.p+hlen,bodylen,
-                            json,sizeof json);
+                            c->in.p+hlen,bodylen,json,cap);
     const char *text=status==200?"OK":
-                     status==401?"Unauthorized":"Bad Request";
-    char reply[1024];
-    int n=snprintf(reply,sizeof reply,
+                     status==401?"Unauthorized":
+                     status==403?"Forbidden":
+                     status==500?"Internal Server Error":
+                     "Bad Request";
+    char head[512];
+    int n=snprintf(head,sizeof head,
       "HTTP/1.1 %d %s\r\n"
       "Content-Type: application/nostr+json+rpc\r\n"
       "Access-Control-Allow-Origin: *\r\n"
-      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-      status,text,strlen(json),json);
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+      status,text,strlen(json));
     pthread_mutex_lock(&c->write_mu);
-    out_add_locked(c,reply,n);
+    out_add_locked(c,head,n);
+    out_add_locked(c,json,strlen(json));
     pthread_mutex_unlock(&c->write_mu);
+    free(json);
     c->state=2;
     c->close_after_flush=1;
     conn_mark_dirty(c);
@@ -391,16 +451,18 @@ static int conn_process_http(conn *c){
     c->in.len-=hlen+bodylen;
     return 0;
   } else {
-    char reply[2048];
-    const char *info=nip11_json();
-    int n=snprintf(reply,sizeof reply,
+    char *info=nip11_json();
+    char head[512];
+    int n=snprintf(head,sizeof head,
       "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"
       "Access-Control-Allow-Origin: *\r\n"
-      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-      strlen(info),info);
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+      strlen(info));
     pthread_mutex_lock(&c->write_mu);
-    out_add_locked(c,reply,n);
+    out_add_locked(c,head,n);
+    out_add_locked(c,info,strlen(info));
     pthread_mutex_unlock(&c->write_mu);
+    free(info);
     c->state=2;
     c->close_after_flush=1;
     conn_mark_dirty(c);
@@ -488,6 +550,12 @@ static void accept_all(nostrc_relay *r,net_loop *loop,int listen_fd,int idx){
     setsockopt(fd,SOL_SOCKET,SO_SNDBUF,(const char*)&sndbuf,sizeof sndbuf);
     conn *c=calloc(1,sizeof(conn));
     c->fd=fd; c->relay=r; c->loop=loop; c->net_idx=idx; c->refs=1;
+    {
+      struct sockaddr_in peer;
+      socklen_t plen=sizeof peer;
+      if(!getpeername(fd,(struct sockaddr*)&peer,&plen))
+        inet_ntop(AF_INET,&peer.sin_addr,c->ip,sizeof c->ip);
+    }
     c->net_want_read=1; c->net_want_write=0;
     pthread_mutex_init(&c->write_mu,NULL);
     auth_conn_init(c);
@@ -595,6 +663,7 @@ nostrc_relay *nostrc_open_config(const char *data_dir,int port,
   pthread_cond_init(&r->query_cond,NULL);
   r->store=store_open(data_dir);
   if(!r->store){ free(r); return NULL; }
+  admin_init(r,data_dir);
   int nn=r->threads.net_threads;
   r->dirty_heads=calloc(nn,sizeof(conn*));
   r->loops=calloc(nn,sizeof(net_loop*));

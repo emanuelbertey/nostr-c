@@ -2,6 +2,8 @@
  * See httpauth.h. */
 #define _GNU_SOURCE
 #include "httpauth.h"
+#include "admin.h"
+#include "buf.h"
 #include "event.h"
 #include "hex.h"
 #include "sha256.h"
@@ -158,13 +160,20 @@ int httpauth_rpc(const char *method,const char *target,
       "{\"result\":null,\"error\":\"malformed request\"}");
     return 400;
   }
-  int known=!strcmp(yyjson_get_str(meth),"supportedmethods");
+  yyjson_val *params=yyjson_obj_get(root,"params");
+  buf out; buf_init(&out);
+  int status=admin_rpc(yyjson_get_str(meth),params,&out);
   yyjson_doc_free(req);
-  if(known)
+  if(out.len>=cap){
+    /* Reply does not fit the caller's buffer: say so
+     * instead of truncating into invalid JSON. */
+    buf_free(&out);
     reply_json(reply,cap,
-      "{\"result\":[\"supportedmethods\"],\"error\":null}");
-  else
-    reply_json(reply,cap,
-      "{\"result\":null,\"error\":\"unknown method\"}");
-  return 200;
+      "{\"result\":null,\"error\":\"reply too large\"}");
+    return 500;
+  }
+  memcpy(reply,out.p,out.len);
+  reply[out.len]=0;
+  buf_free(&out);
+  return status;
 }

@@ -5,6 +5,7 @@
  * event.c (per-kind validation), privacy.c (private-kind
  * visibility) and the gates below. */
 #include "server.h"
+#include "admin.h"
 #include "buf.h"
 #include "count.h"
 #include "delegation.h"
@@ -93,13 +94,6 @@ static void sub_index_register(sub *s){
 }
 static char *xstrndup(const char *s,size_t n){
   char *p=malloc(n+1); memcpy(p,s,n); p[n]=0; return p;
-}
-static void buf_json_escape(buf *b,const char *s){
-  for(;*s;s++){
-    if(*s=='"'||*s=='\\') buf_addc(b,'\\');
-    if((unsigned char)*s<0x20) buf_addc(b,' ');
-    else buf_addc(b,*s);
-  }
 }
 static void send_notice(conn *c,const char *msg){
   buf b; buf_init(&b);
@@ -452,7 +446,9 @@ static void prepare_event(job *j){
             expired=1;
         }
       }
-      if(!expired&&!event_check_id(obj,&light)){
+      if(!expired&&!admin_event_blocked(light.pub,light.id,
+                                     light.kind)&&
+       !event_check_id(obj,&light)){
         j->ev=light; j->ev_valid=1;
         j->action=ACT_DUPLICATE;
         yyjson_doc_free(doc); return;
@@ -501,6 +497,12 @@ static void prepare_event(job *j){
   } else if(event_verify_sig(&j->ev)){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
+  } else if(admin_event_blocked(j->ev.pub,j->ev.id,j->ev.kind)){
+    /* NIP-86: banned pubkey/event, disallowed kind, or
+     * an allowlist the author is not on. */
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "blocked: relay management (NIP-86)");
   } else if(j->ev.kind==27235){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,
@@ -534,6 +536,30 @@ static void prepare_event(job *j){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,
              "invalid: gift wrap without p tag (NIP-59)");
+  } else if(j->ev.kind==28934||j->ev.kind==28936){
+    /* NIP-43 join/leave: consumed by the relay, never
+     * stored or fanned out (the join carries the invite
+     * claim). The "-" tag already required AUTH above. */
+    int64_t now=(int64_t)time(NULL);
+    if(j->ev.created<now-600||j->ev.created>now+600){
+      j->action=ACT_REJECT;
+      snprintf(j->reason,sizeof j->reason,
+               "invalid: created_at outside window (NIP-43)");
+    } else if(j->ev.kind==28936){
+      admin_leave(j->ev.pub);
+      j->action=ACT_CONSUMED;
+      snprintf(j->reason,sizeof j->reason,
+               "info: access revoked (NIP-43)");
+    } else if(admin_join(j->ev.pub,
+                         event_tag_value(&j->ev,"claim"))){
+      j->action=ACT_REJECT;
+      snprintf(j->reason,sizeof j->reason,
+               "restricted: invalid invite code (NIP-43)");
+    } else {
+      j->action=ACT_CONSUMED;
+      snprintf(j->reason,sizeof j->reason,
+               "info: welcome (NIP-43)");
+    }
   } else if(event_is_ephemeral(j->ev.kind)){
     j->action=ACT_EPHEMERAL;
   } else {
@@ -677,6 +703,8 @@ static void write_task_run(nostrc_relay *r,write_task *t){
         send_ok(c,j->ev.id,0,j->reason);
       }
       else if(j->action==ACT_REJECT) send_ok(c,j->ev.id,0,j->reason);
+      else if(j->action==ACT_CONSUMED)
+        send_ok(c,j->ev.id,1,j->reason);
       else if(j->action==ACT_EPHEMERAL){
         relay_fanout(r,&j->ev,j->raw,j->rawlen);
         send_ok(c,j->ev.id,1,"");
@@ -900,6 +928,40 @@ static void handle_req(conn *c,yyjson_val *arr){
   viewer_free(&v);
   req_flush(&ctx);
   buf_free(&ctx.prefix);
+  /* NIP-43: asking for kind 28935 mints an ephemeral
+   * invite signed by the relay, delivered only to this
+   * connection. One live invite per connection: repeating
+   * the REQ reuses it while its claim is still pending. */
+  for(int i=0;i<nfilters;i++){
+    int asks_invite=0;
+    if(filters[i].has_kinds)
+      for(int k=0;k<filters[i].nkinds;k++)
+        if(filters[i].kinds[k]==28935) asks_invite=1;
+    if(!asks_invite) continue;
+    if(!c->invite_event||!admin_claim_valid(c->invite_claim)){
+      buf inv; buf_init(&inv);
+      char claim[64]="";
+      if(admin_invite(&inv,claim)){
+        send_notice(c,"rate-limited: too many pending "
+                      "invites (NIP-43)");
+        buf_free(&inv);
+        break;
+      }
+      free(c->invite_event);
+      buf_addc(&inv,0);
+      c->invite_event=inv.p;
+      snprintf(c->invite_claim,sizeof c->invite_claim,"%s",claim);
+    }
+    buf b; buf_init(&b);
+    buf_adds(&b,"[\"EVENT\",\"");
+    buf_json_escape(&b,subid);
+    buf_adds(&b,"\",");
+    buf_adds(&b,c->invite_event);
+    buf_addc(&b,']');
+    conn_send(c,b.p,b.len);
+    buf_free(&b);
+    break;
+  }
   buf b; buf_init(&b);
   buf_adds(&b,"[\"EOSE\",\"");
   buf_json_escape(&b,subid);

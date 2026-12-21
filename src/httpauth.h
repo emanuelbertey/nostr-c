@@ -9,8 +9,8 @@
  * a pubkey listed in NOSTRC_ADMINS (comma/space separated
  * hex64). Returns the HTTP status and fills reply with a
  * JSON body ({"result":...,"error":...}). Any auth
- * failure is 401; the only method served for now is
- * "supportedmethods", unknown methods get an error body. */
+ * failure is 401; authenticated calls dispatch to the
+ * NIP-86 management methods in admin.c. */
 int httpauth_rpc(const char *method, const char *target,
                  const char *host, const char *auth_header,
                  const char *body, size_t bodylen,

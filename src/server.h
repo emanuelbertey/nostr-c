@@ -32,6 +32,9 @@ typedef struct neg_entry {
 
 struct conn {
   int fd;
+  char ip[48]; /* peer address text, for NIP-86 blockip */
+  char *invite_event; /* live NIP-43 invite raw JSON */
+  char invite_claim[64];
   pthread_mutex_t write_mu;
   pthread_mutex_t flush_mu; /* one flusher per conn */
   buf out;

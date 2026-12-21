@@ -1090,3 +1090,16 @@ void store_insert_batch(store *s,insert_item *items,int n){
   if(wrote) s->version++;
   pthread_rwlock_unlock(&s->lock);
 }
+
+/* Delete one stored event by id (NIP-86 banevent). The
+ * log record's state byte flips, like a NIP-09 deletion;
+ * the management list keeps the event from returning. */
+void store_delete_id(store *s,const uint8_t id[32]){
+  pthread_rwlock_wrlock(&s->lock);
+  int64_t idx=hmap_get(&s->by_id,id,32,-1);
+  if(idx>=0&&!s->metas[idx].deleted){
+    meta_delete(s,&s->metas[idx]);
+    s->version++;
+  }
+  pthread_rwlock_unlock(&s->lock);
+}
