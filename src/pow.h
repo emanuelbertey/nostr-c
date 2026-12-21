@@ -2,7 +2,8 @@
 #define POW_H
 #include "event.h"
 
-/* NIP-13 proof of work. The relay minimum comes from the
+/* NIP-13 proof of work. The relay minimum comes from
+ * the min_pow option when options were passed, else the
  * NOSTRC_MIN_POW environment variable (leading zero bits
  * required in the event id); 0 or unset means no minimum,
  * which is also what NIP-11 reports as

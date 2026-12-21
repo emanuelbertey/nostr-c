@@ -24,6 +24,9 @@ jobs:
       - name: WebSocket integration tests
         run: python3 tests/test_relay.py
 
+      - name: Options API tests (FFI surface)
+        run: python3 tests/test_options.py
+
       - name: Show library dependencies
         run: |
           strip build/libnostrc.so

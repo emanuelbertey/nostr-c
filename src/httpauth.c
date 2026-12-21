@@ -6,6 +6,7 @@
 #include "buf.h"
 #include "event.h"
 #include "hex.h"
+#include "options.h"
 #include "sha256.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -47,7 +48,8 @@ static char *b64_decode(const char *s,size_t *outlen){
 }
 
 static int is_admin(const uint8_t pub[32]){
-  const char *list=getenv("NOSTRC_ADMINS");
+  const char *list=options_admins_csv();
+  if(!list) list=getenv("NOSTRC_ADMINS");
   if(!list) return 0;
   char hex[65];
   hex_encode(pub,32,hex);
@@ -82,7 +84,8 @@ static int url_matches(const char *u,const char *target,
   int auth_ok=host&&strlen(host)==auth_len&&
               !strncasecmp(auth,host,auth_len);
   if(!auth_ok){
-    const char *pub=getenv("NOSTRC_URL");
+    const char *pub=options_public_url();
+    if(!pub) pub=getenv("NOSTRC_URL");
     if(pub){
       const char *pa=strstr(pub,"://");
       pa=pa?pa+3:pub;

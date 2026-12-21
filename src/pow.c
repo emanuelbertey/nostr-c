@@ -1,5 +1,6 @@
 /* NIP-13 proof of work gate. */
 #include "pow.h"
+#include "options.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,10 @@ static void read_min_pow(void){
   min_pow = (int)n;
 }
 int pow_min_difficulty(void){
+  /* Explicit options (min_pow, 0 = none) win over the
+   * environment; without options the env value is read
+   * once per process. */
+  if(options_present()) return options_min_pow();
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, read_min_pow);
   return min_pow;

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "identity.h"
 #include "hex.h"
+#include "options.h"
 #include "sha256.h"
 #include <secp256k1.h>
 #include <secp256k1_extrakeys.h>
@@ -65,8 +66,22 @@ static int set_secret(const uint8_t secret[32]){
 
 int identity_init(const char *data_dir){
   pthread_mutex_lock(&id_mu);
-  if(ready){ pthread_mutex_unlock(&id_mu); return 0; }
   uint8_t secret[32];
+  /* An explicit option key wins over the environment
+   * and the key file, and replaces an identity from an
+   * earlier open in this process. It was validated by
+   * options_apply(); a decode failure here is fatal. */
+  const char *opt = options_identity_key_hex();
+  if(opt){
+    if(strlen(opt) != 64 || hex_decode(opt, 64, secret, 32)){
+      pthread_mutex_unlock(&id_mu);
+      return -1;
+    }
+    int rc = set_secret(secret);
+    pthread_mutex_unlock(&id_mu);
+    return rc;
+  }
+  if(ready){ pthread_mutex_unlock(&id_mu); return 0; }
   const char *env = getenv("NOSTRC_RELAY_KEY");
   if(env && strlen(env) == 64 &&
      !hex_decode(env, 64, secret, 32)){

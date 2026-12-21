@@ -6,7 +6,8 @@
  * the Authorization header carries "Nostr <base64>" of a
  * signed kind 27235 event binding the exact URL, method
  * and payload hash, created within the last minute, from
- * a pubkey listed in NOSTRC_ADMINS (comma/space separated
+ * a pubkey listed in the admins_csv option (else
+ * NOSTRC_ADMINS, comma/space separated
  * hex64). Returns the HTTP status and fills reply with a
  * JSON body ({"result":...,"error":...}). Any auth
  * failure is 401; authenticated calls dispatch to the

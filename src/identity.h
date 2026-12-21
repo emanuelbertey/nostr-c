@@ -7,8 +7,9 @@
 /* Relay identity: the relay's own keypair, used to sign
  * relay-authored events (NIP-43 member list kind 13534,
  * role definitions kind 33534, join/leave notices
- * 8000/8001). The secret key comes from NOSTRC_RELAY_KEY
- * (hex64) when set, else from <data_dir>/relay.key,
+ * 8000/8001). The secret key comes from the
+ * identity_key_hex option when set, else NOSTRC_RELAY_KEY
+ * (hex64), else from <data_dir>/relay.key,
  * created with mode 0600 on first open. */
 int identity_init(const char *data_dir);
 int identity_ready(void);

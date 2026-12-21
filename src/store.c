@@ -16,6 +16,7 @@
  * vectors live in RAM, rebuilt by scanning the log. */
 #include "store.h"
 #include "hex.h"
+#include "options.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -940,12 +941,14 @@ static void apply_deletion(store *s,const event *ev){
 }
 static int vanish_applies_here(const event *ev){
   /* NIP-62: ALL_RELAYS, or this relay's own URL
-   * (NOSTRC_URL). A vanish naming another relay is
+   * (public_url option, else NOSTRC_URL). A vanish
+   * naming another relay is
    * stored but does not delete anything here. */
   const char *relay=event_tag_value(ev,"relay");
   if(!relay) return 0;
   if(!strcmp(relay,"ALL_RELAYS")) return 1;
-  const char *own=getenv("NOSTRC_URL");
+  const char *own=options_public_url();
+  if(!own) own=getenv("NOSTRC_URL");
   if(!own||!own[0]) return 0;
   size_t la=strlen(relay),lb=strlen(own);
   while(la&&relay[la-1]=='/') la--;

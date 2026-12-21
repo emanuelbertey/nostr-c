@@ -1,0 +1,194 @@
+name: Release
+
+# Prebuilt libnostrc binaries for FFI consumers.
+# Push a v* tag, or run manually to publish v0.1.0.
+# macOS is not built: the kqueue backend is still a
+# specification (src/net_macos.c), not an implementation.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.1.0' }}
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Unit, WebSocket and options tests
+        run: |
+          ./build/test_unit
+          python3 tests/test_relay.py
+          python3 tests/test_options.py
+      - name: Strip and checksum
+        run: |
+          strip build/libnostrc.so
+          cp build/libnostrc.so libnostrc-linux-x64.so
+          sha256sum libnostrc-linux-x64.so | tee libnostrc-linux-x64.so.sha256
+          ldd libnostrc-linux-x64.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libnostrc-linux-x64
+          path: |
+            libnostrc-linux-x64.so
+            libnostrc-linux-x64.so.sha256
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Unit, WebSocket and options tests
+        run: |
+          ./build/test_unit
+          python3 tests/test_relay.py
+          python3 tests/test_options.py
+      - name: Strip and checksum
+        run: |
+          strip build/libnostrc.so
+          cp build/libnostrc.so libnostrc-linux-arm64.so
+          sha256sum libnostrc-linux-arm64.so | tee libnostrc-linux-arm64.so.sha256
+          ldd libnostrc-linux-arm64.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libnostrc-linux-arm64
+          path: |
+            libnostrc-linux-arm64.so
+            libnostrc-linux-arm64.so.sha256
+
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Unit and WebSocket tests
+        run: |
+          ./build/test_unit.exe
+          NOSTRC_BIN=./build/nostrc.exe python tests/test_relay.py
+      - name: Strip, verify system-only DLLs, checksum
+        run: |
+          strip build/libnostrc.dll
+          cp build/libnostrc.dll nostrc-windows-x64.dll
+          objdump -p nostrc-windows-x64.dll | grep "DLL Name" | tee dlls.txt
+          if grep -qiE "libwinpthread|libgcc|libstdc" dlls.txt; then
+            echo "DLL must not depend on the MinGW runtime"
+            exit 1
+          fi
+          sha256sum nostrc-windows-x64.dll | tee nostrc-windows-x64.dll.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nostrc-windows-x64
+          path: |
+            nostrc-windows-x64.dll
+            nostrc-windows-x64.dll.sha256
+
+  android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # ANDROID_STL=c++_static embeds the C++ runtime, so
+      # the library has no libc++_shared.so dependency.
+      - name: Configure with the NDK
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j
+      - name: Strip, verify no shared C++ runtime, checksum
+        run: |
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            build/libnostrc.so
+          cp build/libnostrc.so libnostrc-android-arm64.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            -d libnostrc-android-arm64.so | tee needed.txt
+          if grep -q "libc++_shared" needed.txt; then
+            echo "libnostrc.so must not depend on libc++_shared.so"
+            exit 1
+          fi
+          sha256sum libnostrc-android-arm64.so | tee libnostrc-android-arm64.so.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libnostrc-android-arm64
+          path: |
+            libnostrc-android-arm64.so
+            libnostrc-android-arm64.so.sha256
+
+  release:
+    needs: [linux-x64, linux-arm64, windows-x64, android-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd assets
+          ls -l
+          {
+            echo "Prebuilt libnostrc shared libraries (stripped),"
+            echo "with yyjson and libsecp256k1 linked in statically."
+            echo "The public C API is include/nostrc.h in this repo,"
+            echo "including nostrc_open_options()."
+            echo
+            echo "Platforms: linux-x64, linux-arm64, windows-x64,"
+            echo "android-arm64 (static C++ runtime, no"
+            echo "libc++_shared.so). macOS is not included yet:"
+            echo "the kqueue backend is still a specification."
+            echo
+            echo "SHA-256:"
+            echo '```'
+            cat *.sha256
+            echo '```'
+          } > notes.md
+          cat notes.md
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              libnostrc-linux-x64.so libnostrc-linux-arm64.so \
+              nostrc-windows-x64.dll libnostrc-android-arm64.so \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$RELEASE_TAG" \
+              libnostrc-linux-x64.so libnostrc-linux-arm64.so \
+              nostrc-windows-x64.dll libnostrc-android-arm64.so \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "nostr+c $RELEASE_TAG" \
+              --notes-file notes.md
+          fi

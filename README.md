@@ -69,7 +69,8 @@ Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 owner/recipient (NIP-42 AUTH); asking for them
 unauthenticated gets a challenge and an `auth-required`
 CLOSED, and protected events (NIP-70) and app data/drafts
-only enter from their authenticated author.
+only enter from their authenticated author. The
+`private_events` option below can turn that gate off.
 
 NIP-65 relay lists (kind 10002, `r` tags with optional
 read/write markers) and NIP-66 relay discovery and
@@ -82,6 +83,63 @@ semantics.
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j
     ./build/nostrc 7777 ./data
+
+## Library API and options
+
+Embedders (FFI or plain C) include `include/nostrc.h` and
+open the relay with `nostrc_open_options()`:
+
+    typedef struct {
+      nostrc_threads threads;
+      const char *identity_key_hex; /* 64 hex or NULL */
+      const char *public_url;       /* or NULL */
+      const char *admins_csv;       /* hex pubkeys comma-separated or NULL */
+      int min_pow;                  /* 0 = none */
+      const char *name;             /* NIP-11 or NULL */
+      const char *description;
+      const char *icon_url;
+      const char *contact;
+      int private_events;           /* 1 gate private kinds (default), 0 serve without AUTH */
+    } nostrc_options;
+    nostrc_relay *nostrc_open_options(const char *data_dir, int port,
+                                      const nostrc_options *options);
+
+Strings are copied during the call. A NULL string leaves
+that setting to its default: `identity_key_hex` falls back
+to `NOSTRC_RELAY_KEY`, then `<data_dir>/relay.key`;
+`public_url` (used by NIP-62 vanish and the NIP-98 token
+URL check) to `NOSTRC_URL`; `admins_csv` (pubkeys allowed
+to call the NIP-86 management RPC) to `NOSTRC_ADMINS`;
+`name`/`description`/`icon_url` to the values set through
+the management RPC, then the built-in defaults. `contact`
+is reported in NIP-11 when set. An invalid
+`identity_key_hex` or `admins_csv` entry fails the open
+(NULL) instead of silently falling back; the identity key
+is taken from the struct directly and never written to
+the process environment. `min_pow` is the NIP-13 minimum
+(0 = none) and, when options are passed, wins over
+`NOSTRC_MIN_POW`. `private_events=1` is the default gate
+described above; `0` serves and accepts private kinds
+without AUTH (protected events, NIP-70, and private
+groups, NIP-29, stay gated). Note a zero-initialized
+struct has `private_events=0`; set it to 1 explicitly for
+the default. Passing NULL options, and the older
+`nostrc_open()` / `nostrc_open_config()` entry points,
+keep the previous behavior exactly. One relay per process
+is assumed.
+
+## Prebuilt releases
+
+GitHub Releases carry stripped prebuilt libraries:
+`libnostrc-linux-x64.so`, `libnostrc-linux-arm64.so`,
+`nostrc-windows-x64.dll` and `libnostrc-android-arm64.so`
+(Android with the C++ runtime embedded statically, so no
+`libc++_shared.so` dependency; Windows with system DLLs
+only), each with its SHA-256 in the release notes. They
+are built and tested by `.github/workflows/release.yml`
+on a `v*` tag or manual dispatch. macOS is not in the
+release yet: the kqueue backend (`src/net_macos.c`) is
+still a specification, not an implementation.
 
 ## Architecture
 
@@ -131,6 +189,7 @@ extra writers only parallelize fanout/OK work.
 - `src/compat.h` POSIX/Winsock portability layer
 - `src/net_macos.c` kqueue backend (specification only)
 - `src/config.c` thread-count configuration
+- `src/options.c` nostrc_open_options() relay options
 - `src/pipeline.h` verify/write/query pipeline contract
 - `src/ws.c` WebSocket handshake and frames
 - `src/event.c` event parsing, id and signature checks

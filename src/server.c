@@ -9,6 +9,7 @@
 #include "groups.h"
 #include "buf.h"
 #include "identity.h"
+#include "options.h"
 #include "pow.h"
 #include "httpauth.h"
 #include "ws.h"
@@ -33,11 +34,16 @@
 /* Built per request: name/description/icon can change
  * through the NIP-86 RPC, and limitation.min_pow_difficulty
  * reflects the configured NIP-13 minimum (0 when none).
+ * Explicit options win over the RPC-set values.
  * Caller frees. */
 static char *nip11_json(void){
-  char *name=admin_info("name");
-  char *desc=admin_info("description");
-  char *icon=admin_info("icon");
+  char *name=options_name()?strdup(options_name())
+                           :admin_info("name");
+  char *desc=options_description()?strdup(options_description())
+                                 :admin_info("description");
+  char *icon=options_icon_url()?strdup(options_icon_url())
+                               :admin_info("icon");
+  const char *contact=options_contact();
   char pubhex[65]="";
   if(identity_ready()) identity_pubkey_hex(pubhex);
   buf b; buf_init(&b);
@@ -49,6 +55,11 @@ static char *nip11_json(void){
   if(icon){
     buf_adds(&b,",\"icon\":\"");
     buf_json_escape(&b,icon);
+    buf_addc(&b,'"');
+  }
+  if(contact){
+    buf_adds(&b,",\"contact\":\"");
+    buf_json_escape(&b,contact);
     buf_addc(&b,'"');
   }
   if(pubhex[0]){
@@ -633,11 +644,19 @@ static int make_listen(int port){
   return fd;
 }
 
-nostrc_relay *nostrc_open_config(const char *data_dir,int port,
-                                 const nostrc_threads *threads){
+static nostrc_relay *open_relay(const char *data_dir,int port,
+                                const nostrc_threads *threads,
+                                const nostrc_options *options){
 #ifndef _WIN32
   signal(SIGPIPE,SIG_IGN);
 #endif
+  /* Install options before the store and identity read
+   * them. Invalid options fail the open. */
+  if(options_apply(options)){
+    fprintf(stderr,"nostrc: invalid options (identity_key_hex "
+                   "or admins_csv)\n");
+    return NULL;
+  }
   nostrc_relay *r=calloc(1,sizeof(nostrc_relay));
   r->port=port;
   config_defaults(&r->threads);
@@ -666,6 +685,11 @@ nostrc_relay *nostrc_open_config(const char *data_dir,int port,
   r->store=store_open(data_dir);
   if(!r->store){ free(r); return NULL; }
   admin_init(r,data_dir);
+  if(options&&options->identity_key_hex&&!identity_ready()){
+    fprintf(stderr,"nostrc: identity_key_hex rejected\n");
+    store_close(r->store); free(r);
+    return NULL;
+  }
   groups_init(r,data_dir);
   int nn=r->threads.net_threads;
   r->dirty_heads=calloc(nn,sizeof(conn*));
@@ -685,7 +709,16 @@ nostrc_relay *nostrc_open_config(const char *data_dir,int port,
   return r;
 }
 nostrc_relay *nostrc_open(const char *data_dir,int port){
-  return nostrc_open_config(data_dir,port,NULL);
+  return open_relay(data_dir,port,NULL,NULL);
+}
+nostrc_relay *nostrc_open_config(const char *data_dir,int port,
+                                 const nostrc_threads *threads){
+  return open_relay(data_dir,port,threads,NULL);
+}
+nostrc_relay *nostrc_open_options(const char *data_dir,int port,
+                                  const nostrc_options *options){
+  return open_relay(data_dir,port,
+                    options?&options->threads:NULL,options);
 }
 void nostrc_threads_used(nostrc_relay *r,nostrc_threads *out){
   *out=r->threads;
@@ -745,6 +778,7 @@ void nostrc_close(nostrc_relay *r){
   free(r->fanout_cond); free(r->fanout_head); free(r->fanout_tail);
   store_close(r->store);
   free(r);
+  options_clear();
 }
 long nostrc_event_count(nostrc_relay *r){
   return store_count(r->store);

@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 /* Authenticated identities on one connection (NIP-42).
- * Private kinds are only served to their owner/recipient:
+ * Unless the private_events option is 0, private kinds
+ * are only served to their owner/recipient:
  * kind 4 (author or p recipient), gift wraps 1059/21059
  * (p recipient), app data 78/30078 and drafts
  * 31234/1234/10013 (author), remote signing 24133 and

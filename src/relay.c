@@ -11,6 +11,7 @@
 #include "delegation.h"
 #include "groups.h"
 #include "hex.h"
+#include "options.h"
 #include "pow.h"
 #include "query.h"
 #include "search.h"
@@ -525,7 +526,8 @@ static void prepare_event(job *j){
     snprintf(j->reason,sizeof j->reason,
              "auth-required: protected event, only its "
              "authenticated author may publish it (NIP-70)");
-  } else if((j->ev.kind==78||j->ev.kind==30078||
+  } else if(options_private_events()&&
+            (j->ev.kind==78||j->ev.kind==30078||
              j->ev.kind==31234||j->ev.kind==1234||
              j->ev.kind==10013)&&
             !auth_is_authed(j->c,j->ev.pub)){
