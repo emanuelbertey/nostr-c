@@ -47,6 +47,11 @@ target_include_directories(nostrc PUBLIC include PRIVATE src)
 target_link_libraries(nostrc PRIVATE secp256k1 leveldb yyjson)
 if(WIN32)
   target_link_libraries(nostrc PRIVATE ws2_32 pthread)
+  # Embed the MinGW runtimes: the DLL must not need
+  # libstdc++-6.dll or libwinpthread-1.dll next to it.
+  target_link_options(nostrc PRIVATE
+    -static-libgcc -static-libstdc++
+    -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
 elseif(ANDROID)
   # pthread and libm live inside Android libc.
   target_link_libraries(nostrc PRIVATE m)
