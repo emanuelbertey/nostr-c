@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <time.h>
 #include <time.h>
 
 /* ---- small open-addressing hash map: byte key -> int64 ---- */
@@ -394,9 +396,12 @@ static void meta_fill(meta *m,const event *ev){
 static void meta_delete(store *s,meta *m,leveldb_writebatch_t *batch){
   if(m->deleted) return;
   m->deleted=1;
-  if(m->raw_cache&&!m->raw_refs){
+  if(m->raw_cache&&!__atomic_load_n(&m->raw_refs,__ATOMIC_ACQUIRE)){
     s->cache_bytes-=m->raw_cache_len;
-    free(m->raw_cache); m->raw_cache=NULL; m->raw_cache_len=0;
+    char *dead=m->raw_cache;
+    __atomic_store_n(&m->raw_cache,NULL,__ATOMIC_RELEASE);
+    m->raw_cache_len=0;
+    free(dead);
   }
   /* pinned: store_raw_release frees it when refs drop */
   batch_ctx c={batch,NULL,0,1};
@@ -529,9 +534,8 @@ int store_has_id(store *s,const uint8_t id[32]){
  * hit ~20% and paid a ~3.6 us LevelDB get per event;
  * 128 MB measured get_raw 318 -> ~200 us per 100 and
  * exact_ids_100 ~1,660 -> ~2,900/s warm in relay-bench.
- * 192 MB measured no better. Populated on query misses
- * only, never on insert, so a bulk ingest of gift wraps
- * cannot thrash it. */
+ * 192 MB measured no better. Populated on insert and on
+ * query misses; FIFO budget bounds RAM either way. */
 #define RAW_CACHE_BUDGET (128u<<20)
 /* Caller holds the read lock (meta lookup). Borrowed raw
  * is pinned: eviction and deletion skip pinned entries,
@@ -544,6 +548,52 @@ const char *store_get_raw_borrow(store *s,const uint8_t id[32],
   if(!cm) return NULL;
   return store_get_raw_borrow_idx(s,(int32_t)(cm-s->metas),len,pin);
 }
+/* cache_mu held. Adopt owned buffer v as m's cache entry
+ * with FIFO eviction skipping pinned entries. Returns 1
+ * when adopted (caller must not free v). */
+static int cache_adopt_locked(store *s,meta *m,int32_t idx,
+                              char *v,size_t len){
+  if(m->deleted||m->raw_cache) return 0;
+  size_t scan=s->cache_q_tail-s->cache_q_head;
+  while(s->cache_bytes+len>RAW_CACHE_BUDGET&&scan--){
+    int32_t victim=s->cache_q[s->cache_q_head++];
+    if(victim<0||(size_t)victim>=s->nmeta) continue;
+    meta *vm=&s->metas[victim];
+    if(!vm->raw_cache) continue;
+    if(__atomic_load_n(&vm->raw_refs,__ATOMIC_ACQUIRE)){
+      if(s->cache_q_tail==s->cache_q_cap){
+        s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
+        s->cache_q=realloc(s->cache_q,
+                            s->cache_q_cap*sizeof(int32_t));
+      }
+      s->cache_q[s->cache_q_tail++]=victim;
+      continue;
+    }
+    s->cache_bytes-=vm->raw_cache_len;
+    char *dead=vm->raw_cache;
+    __atomic_store_n(&vm->raw_cache,NULL,__ATOMIC_RELEASE);
+    vm->raw_cache_len=0;
+    free(dead);
+  }
+  if(s->cache_q_head==s->cache_q_tail)
+    s->cache_q_head=s->cache_q_tail=0;
+  if(s->cache_bytes+len>RAW_CACHE_BUDGET) return 0;
+  m->raw_cache=v; m->raw_cache_len=len;
+  s->cache_bytes+=len;
+  if(s->cache_q_tail==s->cache_q_cap){
+    if(s->cache_q_head>0){
+      memmove(s->cache_q,s->cache_q+s->cache_q_head,
+              (s->cache_q_tail-s->cache_q_head)*sizeof(int32_t));
+      s->cache_q_tail-=s->cache_q_head; s->cache_q_head=0;
+    } else {
+      s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
+      s->cache_q=realloc(s->cache_q,
+                          s->cache_q_cap*sizeof(int32_t));
+    }
+  }
+  s->cache_q[s->cache_q_tail++]=idx;
+  return 1;
+}
 const char *store_get_raw_borrow_idx(store *s,int32_t idx,
                                      size_t *len,int32_t *pin){
   *pin=-1;
@@ -551,15 +601,25 @@ const char *store_get_raw_borrow_idx(store *s,int32_t idx,
   meta *m=&s->metas[idx];
   if(m->deleted) return NULL;
   const uint8_t *id=m->id;
-  pthread_mutex_lock(&s->cache_mu);
-  if(m->raw_cache){
-    m->raw_refs++;
-    *len=m->raw_cache_len; *pin=idx;
-    const char *raw=m->raw_cache;
-    pthread_mutex_unlock(&s->cache_mu);
-    return raw;
+  /* Lock-free cache hit: pin with an atomic refcount and
+   * recheck the pointer. Eviction (cache_mu held) only
+   * frees entries with zero refs and NULLs the pointer
+   * before freeing, so a borrower that loses the race
+   * sees the NULL, drops its ref and never touches the
+   * freed bytes. The mutex version paid 200 lock/unlock
+   * per 100-event query and one descheduled holder made
+   * a 43 ms convoy: that was the REQ p99 tail. */
+  {
+    char *raw=__atomic_load_n(&m->raw_cache,__ATOMIC_ACQUIRE);
+    if(raw){
+      __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
+      if(__atomic_load_n(&m->raw_cache,__ATOMIC_ACQUIRE)==raw){
+        *len=m->raw_cache_len; *pin=idx;
+        return raw;
+      }
+      __atomic_sub_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
+    }
   }
-  pthread_mutex_unlock(&s->cache_mu);
   char key[41]; key[0]='c';
   put_be64((uint8_t*)key+1,inv_created(m->created));
   memcpy(key+9,id,32);
@@ -570,73 +630,40 @@ const char *store_get_raw_borrow_idx(store *s,int32_t idx,
   if(*len>=RAW_CACHE_BUDGET) return v; /* owned, pin=-1 */
   pthread_mutex_lock(&s->cache_mu);
   if(m->raw_cache){ /* another thread cached it first */
-    m->raw_refs++;
+    __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
     *len=m->raw_cache_len; *pin=idx;
     const char *raw=m->raw_cache;
     pthread_mutex_unlock(&s->cache_mu);
     free(v);
     return raw;
   }
-  if(!m->deleted){
-    /* FIFO eviction, skipping pinned entries (requeued). */
-    size_t scan=s->cache_q_tail-s->cache_q_head;
-    while(s->cache_bytes+*len>RAW_CACHE_BUDGET&&scan--){
-      int32_t victim=s->cache_q[s->cache_q_head++];
-      if(victim<0||(size_t)victim>=s->nmeta) continue;
-      meta *vm=&s->metas[victim];
-      if(!vm->raw_cache) continue;
-      if(vm->raw_refs){
-        if(s->cache_q_tail==s->cache_q_cap){
-          s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
-          s->cache_q=realloc(s->cache_q,
-                              s->cache_q_cap*sizeof(int32_t));
-        }
-        s->cache_q[s->cache_q_tail++]=victim;
-        continue;
-      }
-      s->cache_bytes-=vm->raw_cache_len;
-      free(vm->raw_cache); vm->raw_cache=NULL; vm->raw_cache_len=0;
-    }
-    if(s->cache_q_head==s->cache_q_tail)
-      s->cache_q_head=s->cache_q_tail=0;
-    if(s->cache_bytes+*len<=RAW_CACHE_BUDGET){
-      /* adopt the LevelDB buffer as the cache entry: the
-       * only copy on a miss is LevelDB's own */
-      m->raw_cache=v; m->raw_cache_len=*len;
-      s->cache_bytes+=*len;
-      if(s->cache_q_tail==s->cache_q_cap){
-        if(s->cache_q_head>0){
-          memmove(s->cache_q,s->cache_q+s->cache_q_head,
-                  (s->cache_q_tail-s->cache_q_head)*sizeof(int32_t));
-          s->cache_q_tail-=s->cache_q_head; s->cache_q_head=0;
-        } else {
-          s->cache_q_cap=s->cache_q_cap?s->cache_q_cap*2:4096;
-          s->cache_q=realloc(s->cache_q,
-                              s->cache_q_cap*sizeof(int32_t));
-        }
-      }
-      s->cache_q[s->cache_q_tail++]=idx;
-      m->raw_refs++;
-      *pin=idx;
-      pthread_mutex_unlock(&s->cache_mu);
-      return v;
-    }
+  if(cache_adopt_locked(s,m,idx,v,*len)){
+    __atomic_add_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
+    *pin=idx;
+    pthread_mutex_unlock(&s->cache_mu);
+    return v;
   }
   pthread_mutex_unlock(&s->cache_mu);
   return v; /* owned, pin=-1 */
 }
 void store_raw_release(store *s,const char *raw,int32_t pin){
   if(pin<0){ free((void*)raw); return; }
-  pthread_mutex_lock(&s->cache_mu);
-  if((size_t)pin<s->nmeta){
-    meta *m=&s->metas[pin];
-    if(m->raw_refs>0) m->raw_refs--;
-    if(!m->raw_refs&&m->deleted&&m->raw_cache){
+  if((size_t)pin>=s->nmeta) return;
+  meta *m=&s->metas[pin];
+  int refs=__atomic_sub_fetch(&m->raw_refs,1,__ATOMIC_ACQ_REL);
+  if(refs==0&&m->deleted){
+    /* rare: take the mutex and free if still ours */
+    pthread_mutex_lock(&s->cache_mu);
+    if(!__atomic_load_n(&m->raw_refs,__ATOMIC_ACQUIRE)&&
+       m->deleted&&m->raw_cache){
       s->cache_bytes-=m->raw_cache_len;
-      free(m->raw_cache); m->raw_cache=NULL; m->raw_cache_len=0;
+      char *dead=m->raw_cache;
+      __atomic_store_n(&m->raw_cache,NULL,__ATOMIC_RELEASE);
+      m->raw_cache_len=0;
+      free(dead);
     }
+    pthread_mutex_unlock(&s->cache_mu);
   }
-  pthread_mutex_unlock(&s->cache_mu);
 }
 char *store_get_raw(store *s,const uint8_t id[32],size_t *len){
   int32_t pin;
@@ -778,6 +805,21 @@ static enum insert_result insert_locked(store *s,const event *ev,
   if(ck){ hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx); free(ck); }
   counters_add(s,m,1);
   index_add(s,m,(int32_t)idx);
+  /* Populate the raw cache on insert: a cold LevelDB get
+   * measured 43.9 ms once (compaction / cold SST), which
+   * is the whole p99 tail of latest/author/exact_ids.
+   * The raw is already in memory here; adopting a copy
+   * costs a memcpy and keeps REQ off LevelDB. FIFO
+   * budget still bounds RAM, so bulk gift-wrap ingest
+   * only rotates the cache, never grows it. */
+  if(rawlen<RAW_CACHE_BUDGET){
+    char *copy=malloc(rawlen);
+    memcpy(copy,raw,rawlen);
+    pthread_mutex_lock(&s->cache_mu);
+    if(!cache_adopt_locked(s,m,(int32_t)idx,copy,rawlen))
+      free(copy);
+    pthread_mutex_unlock(&s->cache_mu);
+  }
   if(m->expiration>0&&(!s->min_expiration||m->expiration<s->min_expiration))
     s->min_expiration=m->expiration;
   if(ev->kind==5) apply_deletion(s,ev,batch);
