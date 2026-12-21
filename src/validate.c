@@ -397,6 +397,7 @@ int validate_kinds(const event *ev,const char **reason){
   *reason="";
   if(validate_generic_tags(ev,reason)) return -1;
   if(validate_generic6(ev,reason)) return -1;
+  if(validate_generic7(ev,reason)) return -1;
   if((ev->kind==1||ev->kind==17)&&
      validate_external(ev,reason)) return -1;
   const tagv *e=first_tag(ev,"e");
@@ -598,6 +599,8 @@ int validate_kinds(const event *ev,const char **reason){
     r=validate_kinds5(ev,reason);
     if(r!=1) return r;
     r=validate_kinds6(ev,reason);
+    if(r!=1) return r;
+    r=validate_kinds7(ev,reason);
     return r==1?0:r;
   }
   }
