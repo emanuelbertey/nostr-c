@@ -18,7 +18,8 @@ enum job_action {
   ACT_REJECT,   /* verified shape, send OK false */
   ACT_EPHEMERAL,/* fanout only, no store */
   ACT_NOTICE,   /* malformed, send NOTICE */
-  ACT_DUPLICATE /* id already stored, OK duplicate */
+  ACT_DUPLICATE, /* id already stored, OK duplicate */
+  ACT_AUTH_REJECT /* AUTH challenge + OK auth-required */
 };
 typedef struct job {
   conn *c;
@@ -31,7 +32,7 @@ typedef struct job {
   int ev_valid;
   event ev;
   char *raw; size_t rawlen;
-  char reason[80];
+  char reason[128];
   struct job *next;  /* pending list */
   struct job *vnext; /* verify queue */
   struct job *qnext; /* query queue */

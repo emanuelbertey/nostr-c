@@ -123,8 +123,8 @@ def main():
             except Exception:
                 time.sleep(0.05)
         check(info['supported_nips'] ==
-              [1,9,11,17,24,30,38,40,45,46,58,59,62,65,66,70,77,78],
-              'NIP-11 declares the 18 NIPs')
+              [1,2,9,10,11,12,17,24,30,38,40,42,45,46,58,59,62,65,66,67,70,77,78],
+              'NIP-11 declares the implemented NIPs')
         ws = WS(port)
         e1 = make_event(1, 'hola', [['t', 'bitcoin']])
         ws.send(['EVENT', e1])
@@ -170,7 +170,10 @@ def main():
         # protected (NIP-70)
         ep = make_event(1, 'protegido', [['-']])
         ws.send(['EVENT', ep])
-        r = ws.recv(); check(r[2] is False, 'protected rejected')
+        r = ws.recv(); check(r[0] == 'AUTH', 'protected asks AUTH')
+        r = ws.recv()
+        check(r[2] is False and r[3].startswith('auth-required:'),
+              'protected rejected unauthenticated')
         # gift wrap without p (NIP-59)
         eg = make_event(1059, 'wrap')
         ws.send(['EVENT', eg])

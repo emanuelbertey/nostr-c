@@ -126,7 +126,8 @@ static void cand_push(candset *cs,ramvec rv){
 
 /* One filter, read lock held. */
 static void query_filter(store *s,const filter *f,int64_t now,results *out,
-                         event_sink sink,void *sink_ctx){
+                         const viewer *viewer,
+                         event_sink sink,void *sink_ctx,int *has_more){
   int limit=f->limit<0?500:(f->limit>5000?5000:f->limit);
   if(limit==0) return;
   (void)out;
@@ -134,11 +135,13 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
   size_t nmeta;
   const meta *metas=store_metas(s,&nmeta);
   if(f->nids&&all_full_hex(f->ids,f->nids)){
-    for(int i=0;i<f->nids&&emitted<limit;i++){
+    for(int i=0;i<f->nids;i++){
       uint8_t id[32];
       if(hex_decode(f->ids[i],64,id,32)) continue;
       const meta *m=store_meta_by_id(s,id);
-      if(!m||!filter_match_skip(f,m,now,FILTER_SKIP_IDS)) continue;
+      if(!m||!filter_match_skip(f,m,now,FILTER_SKIP_IDS)||
+         !privacy_visible(viewer,m)) continue;
+      if(emitted>=limit){ if(has_more) *has_more=1; break; }
       size_t rawlen; int32_t pin;
       const char *raw=store_get_raw_borrow_idx(
           s,(int32_t)(m-metas),&rawlen,&pin);
@@ -235,7 +238,7 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
     idset_init(&seen,seen_cap);
   }
   int32_t last_idx=-1;
-  while(emitted<limit){
+  for(;;){
     int bestc=-1;
     for(int i=0;i<nc;i++){
       if(cursors[i].head<0) continue;
@@ -252,7 +255,9 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
     cursor_advance(c);
     if(idx==last_idx) continue;
     if(use_seen&&!idset_add(&seen,m->id)) continue;
-    if(!filter_match_skip(f,m,now,best.skip)) continue;
+    if(!filter_match_skip(f,m,now,best.skip)||
+       !privacy_visible(viewer,m)) continue;
+    if(emitted>=limit){ if(has_more) *has_more=1; break; }
     size_t rawlen; int32_t pin;
     const char *raw=store_get_raw_borrow_idx(s,idx,&rawlen,&pin);
     if(!raw) continue;
@@ -278,7 +283,9 @@ static int result_cmp(const void *a,const void *b){
 }
 
 void query_run(store *s,filter *filters,int nfilters,
-               event_sink sink,void *ctx){
+               const viewer *viewer,event_sink sink,void *ctx,
+               int *has_more){
+  if(has_more) *has_more=0;
   int64_t now=(int64_t)time(NULL);
   results out={0};
   /* Fast path: one filter without ids already comes out of
@@ -286,13 +293,13 @@ void query_run(store *s,filter *filters,int nfilters,
    * sorting. */
   if(nfilters==1&&!filters[0].nids){
     store_rdlock(s);
-    query_filter(s,&filters[0],now,NULL,sink,ctx);
+    query_filter(s,&filters[0],now,NULL,viewer,sink,ctx,has_more);
     store_rdunlock(s);
     return;
   }
   store_rdlock(s);
   for(int i=0;i<nfilters;i++)
-    query_filter(s,&filters[i],now,&out,NULL,NULL);
+    query_filter(s,&filters[i],now,&out,viewer,NULL,NULL,has_more);
   store_rdunlock(s);
   if(out.n>1){
     qsort(out.r,out.n,sizeof(result),result_cmp);

@@ -54,11 +54,20 @@ int event_parse(yyjson_val *obj,event *ev){
     if(val&&!yyjson_is_str(val)) goto bad;
     yyjson_val *extra=yyjson_arr_size(tag)>2?yyjson_arr_get(tag,2):NULL;
     if(extra&&!yyjson_is_str(extra)) goto bad;
+    yyjson_val *extra2=yyjson_arr_size(tag)>3?yyjson_arr_get(tag,3):NULL;
+    if(extra2&&!yyjson_is_str(extra2)) goto bad;
+    /* Every tag element must be a string (NIP-01). */
+    size_t j,jmax; yyjson_val *el;
+    yyjson_arr_foreach(tag,j,jmax,el)
+      if(!yyjson_is_str(el)) goto bad;
     ev->tags[ev->ntags].name=xstrndup(yyjson_get_str(name),yyjson_get_len(name));
     ev->tags[ev->ntags].value=val?xstrndup(yyjson_get_str(val),yyjson_get_len(val)):xstrndup("",0);
     ev->tags[ev->ntags].extra=extra?xstrndup(yyjson_get_str(extra),yyjson_get_len(extra)):xstrndup("",0);
+    ev->tags[ev->ntags].extra2=extra2?xstrndup(yyjson_get_str(extra2),yyjson_get_len(extra2)):xstrndup("",0);
+    ev->tags[ev->ntags].nelems=(int)yyjson_arr_size(tag);
     ev->ntags++;
   }
+  ev->content=xstrndup(yyjson_get_str(content),yyjson_get_len(content));
   for(int t=0;t<ev->ntags;t++){
     if(!strcmp(ev->tags[t].name,"expiration"))
       ev->expiration=strtoll(ev->tags[t].value,NULL,10);
@@ -74,8 +83,9 @@ bad:
 }
 
 void event_free(event *ev){
-  for(int i=0;i<ev->ntags;i++){free(ev->tags[i].name);free(ev->tags[i].value);free(ev->tags[i].extra);}
+  for(int i=0;i<ev->ntags;i++){free(ev->tags[i].name);free(ev->tags[i].value);free(ev->tags[i].extra);free(ev->tags[i].extra2);}
   free(ev->tags); ev->tags=NULL; ev->ntags=0;
+  free(ev->content); ev->content=NULL;
 }
 
 const char *event_tag_value(const event *ev,const char *name){
@@ -177,9 +187,9 @@ static int relay_is_hex64(const char *u){
   }
   return 1;
 }
-static int is_uint(const char *u,long max){
+static int is_uint(const char *u,long long max){
   if(!*u) return 0;
-  long v=0;
+  long long v=0;
   for(const char *p=u;*p;p++){
     if(*p<'0'||*p>'9') return 0;
     v=v*10+(*p-'0');
@@ -206,28 +216,190 @@ static int is_lower_word(const char *u){
   }
   return 1;
 }
+static int content_is_json_object(const char *content){
+  if(!content||!content[0]) return 0;
+  yyjson_doc *doc=yyjson_read(content,strlen(content),0);
+  if(!doc) return 0;
+  int ok=yyjson_is_obj(yyjson_doc_get_root(doc));
+  yyjson_doc_free(doc);
+  return ok;
+}
 int event_validate_relay_kinds(const event *ev,const char **reason){
   *reason="";
+  /* Expiration shape (NIP-40): a non-numeric expiration
+   * tag is malformed, not "never expires". */
+  for(int i=0;i<ev->ntags;i++){
+    if(!strcmp(ev->tags[i].name,"expiration")&&
+       !is_uint(ev->tags[i].value,4102444800LL)){
+      *reason="invalid: malformed expiration tag (NIP-40)";
+      return -1;
+    }
+  }
+  if(ev->kind==3){
+    /* NIP-02 follow list: empty content, p tags are
+     * hex64 pubkeys, no duplicates, relay hint (third
+     * element) when present is a ws/wss URL. */
+    if(ev->content&&ev->content[0]){
+      *reason="invalid: follow list content must be empty (NIP-02)";
+      return -1;
+    }
+    for(int i=0;i<ev->ntags;i++){
+      if(strcmp(ev->tags[i].name,"p")) continue;
+      if(!relay_is_hex64(ev->tags[i].value)){
+        *reason="invalid: follow list p tag is not a pubkey (NIP-02)";
+        return -1;
+      }
+      if(ev->tags[i].extra[0]&&!is_ws_url(ev->tags[i].extra)){
+        *reason="invalid: follow list relay hint is not ws/wss (NIP-02)";
+        return -1;
+      }
+      for(int j=0;j<i;j++)
+        if(!strcmp(ev->tags[j].name,"p")&&
+           !strcmp(ev->tags[j].value,ev->tags[i].value)){
+          *reason="invalid: follow list repeats a pubkey (NIP-02)";
+          return -1;
+        }
+    }
+    return 0;
+  }
+  if(ev->kind==0){
+    /* NIP-24 profile metadata: JSON object content with
+     * typed fields when present. */
+    if(!content_is_json_object(ev->content)){
+      *reason="invalid: profile content is not a JSON object (NIP-24)";
+      return -1;
+    }
+    yyjson_doc *doc=yyjson_read(ev->content,strlen(ev->content),0);
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    const char *url_fields[]={"website","picture","banner",NULL};
+    for(int i=0;url_fields[i];i++){
+      yyjson_val *v=yyjson_obj_get(root,url_fields[i]);
+      if(v&&(!yyjson_is_str(v)||
+             (strncmp(yyjson_get_str(v),"https://",8)&&
+              strncmp(yyjson_get_str(v),"http://",7)))){
+        *reason="invalid: profile URL field is not http(s) (NIP-24)";
+        yyjson_doc_free(doc);
+        return -1;
+      }
+    }
+    yyjson_val *bot=yyjson_obj_get(root,"bot");
+    if(bot&&!yyjson_is_bool(bot)){
+      *reason="invalid: profile bot field is not a boolean (NIP-24)";
+      yyjson_doc_free(doc);
+      return -1;
+    }
+    yyjson_val *bday=yyjson_obj_get(root,"birthday");
+    if(bday){
+      int ok=yyjson_is_obj(bday);
+      long year=0,month=0,day=0;
+      if(ok){
+        yyjson_val *y=yyjson_obj_get(bday,"year");
+        yyjson_val *m=yyjson_obj_get(bday,"month");
+        yyjson_val *d=yyjson_obj_get(bday,"day");
+        if(y){ if(yyjson_is_int(y)) year=yyjson_get_sint(y); else ok=0; }
+        if(m){ if(yyjson_is_int(m)) month=yyjson_get_sint(m); else ok=0; }
+        if(d){ if(yyjson_is_int(d)) day=yyjson_get_sint(d); else ok=0; }
+        if(month&&(month<1||month>12)) ok=0;
+        if(day&&(day<1||day>31)) ok=0;
+        if(ok&&month&&day){
+          static const int mdays[]={31,29,31,30,31,30,31,31,30,31,30,31};
+          int maxd=mdays[month-1];
+          if(month==2&&year&&
+             !((year%4==0&&year%100!=0)||year%400==0)) maxd=28;
+          if(day>maxd) ok=0;
+        }
+      }
+      if(!ok){
+        *reason="invalid: profile birthday is not a real date (NIP-24)";
+        yyjson_doc_free(doc);
+        return -1;
+      }
+    }
+    yyjson_doc_free(doc);
+    return 0;
+  }
+  if(ev->kind==1){
+    /* NIP-24 r tag on notes: an http(s) reference URL. */
+    for(int i=0;i<ev->ntags;i++){
+      if(strcmp(ev->tags[i].name,"r")) continue;
+      const char *u=ev->tags[i].value;
+      if(strncmp(u,"https://",8)&&strncmp(u,"http://",7)){
+        *reason="invalid: r tag is not an http(s) URL (NIP-24)";
+        return -1;
+      }
+    }
+    return 0;
+  }
+  if(ev->kind==62){
+    /* NIP-62 vanish: a relay tag naming ALL_RELAYS or
+     * one relay URL is required. */
+    const char *relay=event_tag_value(ev,"relay");
+    if(!relay||(strcmp(relay,"ALL_RELAYS")&&!is_ws_url(relay))){
+      *reason="invalid: vanish needs a relay tag (NIP-62)";
+      return -1;
+    }
+    return 0;
+  }
+  if(ev->kind==30078&&!ev->dtag[0]){
+    *reason="invalid: app data without d tag (NIP-78)";
+    return -1;
+  }
+  if(ev->kind==6&&ev->content&&ev->content[0]=='{'){
+    /* NIP-70: a repost must not embed a protected event. */
+    yyjson_doc *doc=yyjson_read(ev->content,strlen(ev->content),0);
+    if(doc){
+      yyjson_val *tags=yyjson_obj_get(yyjson_doc_get_root(doc),"tags");
+      size_t i,max; yyjson_val *tag;
+      if(yyjson_is_arr(tags))
+        yyjson_arr_foreach(tags,i,max,tag){
+          yyjson_val *name=yyjson_is_arr(tag)?yyjson_arr_get(tag,0):NULL;
+          if(yyjson_is_str(name)&&yyjson_get_len(name)==1&&
+             yyjson_get_str(name)[0]=='-'){
+            *reason="invalid: repost embeds a protected event (NIP-70)";
+            yyjson_doc_free(doc);
+            return -1;
+          }
+        }
+      yyjson_doc_free(doc);
+    }
+    return 0;
+  }
   if(ev->kind==10002){
     /* NIP-65 relay list: at least one r tag, relay URL
      * value, optional read/write marker (no marker =
-     * both). Replaceable storage is generic. */
+     * both), no repeated relay, empty content.
+     * Replaceable storage is generic. */
+    if(ev->content&&ev->content[0]){
+      *reason="invalid: relay list (NIP-65): content must be empty";
+      return -1;
+    }
     int nr=0;
     for(int i=0;i<ev->ntags;i++){
       if(strcmp(ev->tags[i].name,"r")) continue;
       nr++;
       if(!is_ws_url(ev->tags[i].value)){
-        *reason="invalid: relay list r tag is not a relay URL";
+        *reason="invalid: relay list (NIP-65): r tag is not a relay URL";
         return -1;
       }
       const char *marker=ev->tags[i].extra;
       if(marker[0]&&strcmp(marker,"read")&&strcmp(marker,"write")){
-        *reason="invalid: relay list marker must be read or write";
+        *reason="invalid: relay list (NIP-65): marker must be read or write";
         return -1;
+      }
+      for(int j=0;j<i;j++){
+        if(strcmp(ev->tags[j].name,"r")) continue;
+        const char *a=ev->tags[j].value,*b=ev->tags[i].value;
+        size_t la=strlen(a),lb=strlen(b);
+        while(la&&a[la-1]=='/') la--;
+        while(lb&&b[lb-1]=='/') lb--;
+        if(la==lb&&!strncmp(a,b,la)){
+          *reason="invalid: relay list (NIP-65): relay repeated";
+          return -1;
+        }
       }
     }
     if(!nr){
-      *reason="invalid: relay list without r tags";
+      *reason="invalid: relay list (NIP-65): without r tags";
       return -1;
     }
     return 0;
@@ -241,33 +413,36 @@ int event_validate_relay_kinds(const event *ev,const char **reason){
       if(!strcmp(name,"frequency")){
         seen=1;
         if(!is_uint(value,31536000)||!strcmp(value,"0")){
-          *reason="invalid: monitor frequency";
+          *reason="invalid: monitor (NIP-66): frequency";
           return -1;
         }
       } else if(!strcmp(name,"timeout")){
-        if(!is_uint(value,3600000)){
-          *reason="invalid: monitor timeout";
+        /* ["timeout", scope, ms] per spec; the reversed
+         * ["timeout", ms, scope] is also accepted. */
+        const char *ms=is_uint(value,3600000)?value:ev->tags[i].extra;
+        const char *scope=is_uint(value,3600000)?ev->tags[i].extra:value;
+        if(!is_uint(ms,3600000)){
+          *reason="invalid: monitor (NIP-66): timeout";
           return -1;
         }
-        if(ev->tags[i].extra[0]&&!is_lower_word(ev->tags[i].extra)){
-          *reason="invalid: monitor timeout scope";
+        if(scope[0]&&!is_lower_word(scope)){
+          *reason="invalid: monitor (NIP-66): timeout scope";
           return -1;
         }
       } else if(!strcmp(name,"c")){
-        seen=1;
         if(!is_lower_word(value)){
-          *reason="invalid: monitor check name";
+          *reason="invalid: monitor (NIP-66): check name";
           return -1;
         }
       } else if(!strcmp(name,"g")){
         if(!is_geohash(value)){
-          *reason="invalid: monitor geohash";
+          *reason="invalid: monitor (NIP-66): geohash";
           return -1;
         }
       }
     }
     if(!seen){
-      *reason="invalid: monitor announcement without frequency or checks";
+      *reason="invalid: monitor (NIP-66): announcement without frequency";
       return -1;
     }
     return 0;
@@ -276,7 +451,12 @@ int event_validate_relay_kinds(const event *ev,const char **reason){
     /* NIP-66 relay discovery (addressable by d = relay
      * URL, or hex pubkey for relays without a URL). */
     if(!ev->dtag[0]||(!is_ws_url(ev->dtag)&&!relay_is_hex64(ev->dtag))){
-      *reason="invalid: discovery d tag must be a relay URL";
+      *reason="invalid: discovery (NIP-66): d tag must be a relay URL";
+      return -1;
+    }
+    if(ev->content&&ev->content[0]&&
+       !content_is_json_object(ev->content)){
+      *reason="invalid: discovery (NIP-66): content is not JSON";
       return -1;
     }
     for(int i=0;i<ev->ntags;i++){
@@ -285,41 +465,41 @@ int event_validate_relay_kinds(const event *ev,const char **reason){
       if(!strcmp(name,"rtt-open")||!strcmp(name,"rtt-read")||
          !strcmp(name,"rtt-write")){
         if(!is_uint(value,3600000)){
-          *reason="invalid: discovery rtt value";
+          *reason="invalid: discovery (NIP-66): rtt value";
           return -1;
         }
       } else if(!strcmp(name,"n")){
         if(strcmp(value,"clearnet")&&strcmp(value,"tor")&&
            strcmp(value,"i2p")&&strcmp(value,"loki")){
-          *reason="invalid: discovery network type";
+          *reason="invalid: discovery (NIP-66): network type";
           return -1;
         }
       } else if(!strcmp(name,"N")){
         if(!is_uint(value,10000)){
-          *reason="invalid: discovery NIP number";
+          *reason="invalid: discovery (NIP-66): NIP number";
           return -1;
         }
       } else if(!strcmp(name,"R")){
         const char *v=value[0]=='!'?value+1:value;
         if(strcmp(v,"auth")&&strcmp(v,"writes")&&
            strcmp(v,"pow")&&strcmp(v,"payment")){
-          *reason="invalid: discovery requirement";
+          *reason="invalid: discovery (NIP-66): requirement";
           return -1;
         }
       } else if(!strcmp(name,"k")){
         const char *v=value[0]=='!'?value+1:value;
         if(!is_uint(v,65535)){
-          *reason="invalid: discovery kind value";
+          *reason="invalid: discovery (NIP-66): kind value";
           return -1;
         }
       } else if(!strcmp(name,"g")){
         if(!is_geohash(value)){
-          *reason="invalid: discovery geohash";
+          *reason="invalid: discovery (NIP-66): geohash";
           return -1;
         }
       } else if(!strcmp(name,"T")||!strcmp(name,"t")){
         if(!value[0]){
-          *reason="invalid: discovery type/topic";
+          *reason="invalid: discovery (NIP-66): type/topic";
           return -1;
         }
       }

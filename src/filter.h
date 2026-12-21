@@ -11,16 +11,21 @@ typedef struct {
 } filter_tag;
 
 typedef struct {
-  char **ids;     int nids;     /* hex, may be prefixes */
-  char **authors; int nauthors; /* hex, may be prefixes */
+  char **ids;     int nids;     /* exact hex64 */
+  char **authors; int nauthors; /* exact hex64 */
   int *kinds;     int nkinds;
+  /* Presence flags: an empty list matches nothing, which
+   * is different from the field being absent. */
+  int has_ids, has_authors, has_kinds;
+  char *search; /* NIP-50, NULL when absent */
   filter_tag tags[FILTER_MAX_TAGS];
   int ntags;
   int64_t since, until; /* 0 = unset */
   int limit;            /* -1 = unset */
 } filter;
 
-/* Parse a filter object. Returns 0 ok, -1 invalid. */
+/* Parse a filter object. Returns 0 ok, -1 invalid,
+ * -2 unsupported (#<not one letter> tag filter). */
 int filter_parse(yyjson_val *obj,filter *f);
 void filter_free(filter *f);
 /* Does meta match (ignoring limit)? Expired events never match. */

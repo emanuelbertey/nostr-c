@@ -1,6 +1,7 @@
 /* NIP-45 COUNT. */
 #include "count.h"
 #include "hex.h"
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -9,8 +10,11 @@ static int all_full_hex(char **list,int n){
   return n>0;
 }
 
-static long count_one(store *s,const filter *f,int64_t now){
-  int simple=!f->since&&!f->until&&!store_has_expired(s,now);
+static long count_one(store *s,const filter *f,int64_t now,
+                      const viewer *viewer){
+  /* Fast counters cannot apply private visibility. */
+  int simple=!f->since&&!f->until&&!store_has_expired(s,now)&&
+             !privacy_filter_may_match_private(f);
   if(simple){
     if(!f->nids&&!f->nauthors&&!f->nkinds&&!f->ntags)
       return store_counter_total(s);
@@ -50,7 +54,7 @@ static long count_one(store *s,const filter *f,int64_t now){
         uint8_t id[32];
         if(hex_decode(f->ids[i],64,id,32)) continue;
         const meta *m=store_meta_by_id(s,id);
-        if(m&&filter_match(f,m,now)) n++;
+        if(m&&filter_match(f,m,now)&&privacy_visible(viewer,m)) n++;
       }
       return n;
     }
@@ -59,15 +63,27 @@ static long count_one(store *s,const filter *f,int64_t now){
   const meta *metas=store_metas(s,&nmeta);
   long n=0;
   for(size_t i=0;i<nmeta;i++)
-    if(filter_match(f,&metas[i],now)) n++;
+    if(filter_match(f,&metas[i],now)&&privacy_visible(viewer,&metas[i])) n++;
   return n;
 }
 
-long count_run(store *s,filter *filters,int nfilters){
+long count_run(store *s,filter *filters,int nfilters,
+               const viewer *viewer){
   int64_t now=(int64_t)time(NULL);
   long total=0;
   store_rdlock(s);
-  for(int i=0;i<nfilters;i++) total+=count_one(s,&filters[i],now);
+  if(nfilters==1){
+    total=count_one(s,&filters[0],now,viewer);
+  } else {
+    /* OR across filters without double counting (NIP-45). */
+    size_t nmeta;
+    const meta *metas=store_metas(s,&nmeta);
+    for(size_t i=0;i<nmeta;i++){
+      if(!privacy_visible(viewer,&metas[i])) continue;
+      for(int f=0;f<nfilters;f++)
+        if(filter_match(&filters[f],&metas[i],now)){ total++; break; }
+    }
+  }
   store_rdunlock(s);
   return total;
 }

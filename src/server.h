@@ -6,6 +6,7 @@
 #include "neg.h"
 #include "net.h"
 #include "pipeline.h"
+#include "privacy.h"
 #include "ws.h"
 #include <pthread.h>
 #include "compat.h"
@@ -55,6 +56,11 @@ struct conn {
   ws_parser parser;
   /* lifecycle: net ref + one ref per queued job/dirty mark */
   volatile int refs;
+  /* NIP-42 auth state (auth_mu) */
+  pthread_mutex_t auth_mu;
+  char challenge[65]; /* "" until issued */
+  uint8_t (*authed)[32];
+  int nauthed, cap_authed;
   /* pipeline sequencer (pipe_mu) */
   uint64_t seq_next, seq_expect;
   job *pending_head, *pending_tail;
@@ -96,6 +102,15 @@ struct nostrc_relay {
   volatile uint64_t appends;
 };
 
+/* auth.c (NIP-42) */
+void auth_issue_challenge(conn *c);
+int auth_is_authed(conn *c,const uint8_t pub[32]);
+int auth_any(conn *c);
+viewer auth_snapshot(conn *c);
+void auth_conn_init(conn *c);
+void auth_conn_free(conn *c);
+void auth_record(conn *c,const uint8_t pub[32]);
+const char *auth_challenge(conn *c,char out[65]);
 /* relay.c */
 void relay_fanout(struct nostrc_relay *r,const event *ev,
                   const char *raw,size_t rawlen);

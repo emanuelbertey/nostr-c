@@ -107,7 +107,8 @@ struct store {
   meta *metas; size_t nmeta, capmeta;
   hmap by_id;        /* id -> meta index */
   hmap coord;        /* "kind:pubhex:d" -> meta index */
-  hmap tombstone;    /* id -> 1 */
+  hmap tombstone;    /* id+pub -> 1 */
+  hmap coord_tomb;   /* coord key -> deletion ts */
   hmap vanish;       /* pub -> ts */
   hmap cnt_kind;     /* kind(4) -> count */
   hmap cnt_author;   /* pub -> count */
@@ -366,6 +367,13 @@ static void meta_fill(meta *m,const event *ev){
     m->tags[i].name=strdup(ev->tags[i].name);
     m->tags[i].value=strdup(ev->tags[i].value);
     m->tags[i].extra=strdup(ev->tags[i].extra?ev->tags[i].extra:"");
+    m->tags[i].extra2=strdup(ev->tags[i].extra2?ev->tags[i].extra2:"");
+    m->tags[i].nelems=ev->tags[i].nelems;
+    /* Hashtags index lowercase (NIP-24): #t bitcoin finds
+     * a "Bitcoin" t tag. Raw JSON keeps the original. */
+    if(!strcmp(m->tags[i].name,"t"))
+      for(char *u=m->tags[i].value;*u;u++)
+        if(*u>='A'&&*u<='Z') *u+=32;
   }
 }
 
@@ -540,6 +548,7 @@ static int log_rename_replace(const char *from,const char *to){
 #define LOG_EVENT 1
 #define LOG_TOMBSTONE 2
 #define LOG_VANISH 3
+#define LOG_COORD_TOMBSTONE 4
 static int log_reserve(store *s,size_t need){
   if(s->log_len+need<=s->map_cap) return 0;
   size_t ncap=s->map_cap?s->map_cap:16u<<20;
@@ -581,7 +590,8 @@ static store *store_open_internal(const char *dir,int allow_compact){
   store *s=calloc(1,sizeof(store));
   pthread_rwlock_init(&s->lock,NULL);
   hmap_init(&s->by_id); hmap_init(&s->coord);
-  hmap_init(&s->tombstone); hmap_init(&s->vanish);
+  hmap_init(&s->tombstone); hmap_init(&s->coord_tomb);
+  hmap_init(&s->vanish);
   hmap_init(&s->cnt_kind); hmap_init(&s->cnt_author);
   hmap_init(&s->cnt_authorkind); hmap_init(&s->cnt_tag);
   hmap_init(&s->cnt_kind_tag);
@@ -611,9 +621,10 @@ static store *store_open_internal(const char *dir,int allow_compact){
     if(len>64u<<20||off+LOG_HDR+len>fsize) break;
     const char *payload=s->map+off+LOG_HDR;
     if(type==LOG_TOMBSTONE&&len==64){
-      hmap_set(&s->tombstone,(const uint8_t*)payload,32,1);
+      hmap_set(&s->tombstone,(const uint8_t*)payload,64,1);
       int64_t idx=hmap_get(&s->by_id,(const uint8_t*)payload,32,-1);
-      if(idx>=0&&!s->metas[idx].deleted){
+      if(idx>=0&&!s->metas[idx].deleted&&
+         !memcmp(s->metas[idx].pub,payload+32,32)){
         s->metas[idx].deleted=1;
         counters_add(s,&s->metas[idx],-1);
       }
@@ -626,11 +637,29 @@ static store *store_open_internal(const char *dir,int allow_compact){
         hmap_set(&s->vanish,(const uint8_t*)payload,32,(int64_t)ts);
       for(size_t i=0;i<s->nmeta;i++){
         meta *m=&s->metas[i];
-        if(!m->deleted&&!memcmp(m->pub,payload,32)&&
-           m->created<=(int64_t)ts){
+        if(m->deleted||m->created>(int64_t)ts||m->kind==62) continue;
+        int own=!memcmp(m->pub,payload,32);
+        int wrap=0;
+        if(m->kind==1059)
+          for(int t=0;t<m->ntags;t++){
+            uint8_t p[32];
+            if(!strcmp(m->tags[t].name,"p")&&
+               !hex_decode(m->tags[t].value,strlen(m->tags[t].value),p,32)&&
+               !memcmp(p,payload,32)) wrap=1;
+          }
+        if(own||wrap){
           m->deleted=1; counters_add(s,m,-1);
         }
       }
+      garbage+=LOG_HDR+len;
+    } else if(type==LOG_COORD_TOMBSTONE&&len>8){
+      uint64_t ts=0;
+      for(int i=0;i<8;i++) ts=(ts<<8)|(uint8_t)payload[i];
+      int64_t prev=hmap_get(&s->coord_tomb,
+                            (const uint8_t*)payload+8,len-8,0);
+      if((int64_t)ts>prev)
+        hmap_set(&s->coord_tomb,(const uint8_t*)payload+8,len-8,
+                 (int64_t)ts);
       garbage+=LOG_HDR+len;
     } else if(type==LOG_EVENT){
       yyjson_doc *doc=yyjson_read(payload,len,0);
@@ -846,10 +875,12 @@ static void apply_deletion(store *s,const event *ev){
         if(!m->deleted&&!memcmp(m->pub,ev->pub,32))
           meta_delete(s,m);
       }
-      /* Tombstone so the event cannot come back. */
-      hmap_set(&s->tombstone,target,32,1);
+      /* Tombstone so the event cannot come back. Keyed
+       * by id+author: a foreign deletion request must
+       * not block the real author's event. */
       uint8_t rec[64];
       memcpy(rec,target,32); memcpy(rec+32,ev->pub,32);
+      hmap_set(&s->tombstone,rec,64,1);
       log_append(s,LOG_TOMBSTONE,rec,64);
     } else if(!strcmp(ev->tags[i].name,"a")){
       /* kind:pubkey:d coordinate */
@@ -867,6 +898,18 @@ static void apply_deletion(store *s,const event *ev){
           size_t clen; char *ck=coord_key(kind,pub,d,&clen);
           int64_t idx=hmap_get(&s->coord,(uint8_t*)ck,clen,-1);
           if(idx>=0) meta_delete(s,&s->metas[idx]);
+          /* Coordinate tombstone: versions at or before
+           * the deletion cannot come back; a newer
+           * version may be published again (NIP-09). */
+          int64_t prev=hmap_get(&s->coord_tomb,(uint8_t*)ck,clen,0);
+          if(ev->created>prev){
+            hmap_set(&s->coord_tomb,(uint8_t*)ck,clen,ev->created);
+            char *rec=malloc(8+clen);
+            put_be64((uint8_t*)rec,(uint64_t)ev->created);
+            memcpy(rec+8,ck,clen);
+            log_append(s,LOG_COORD_TOMBSTONE,rec,8+clen);
+            free(rec);
+          }
           free(ck);
         }
       }
@@ -874,7 +917,22 @@ static void apply_deletion(store *s,const event *ev){
     }
   }
 }
+static int vanish_applies_here(const event *ev){
+  /* NIP-62: ALL_RELAYS, or this relay's own URL
+   * (NOSTRC_URL). A vanish naming another relay is
+   * stored but does not delete anything here. */
+  const char *relay=event_tag_value(ev,"relay");
+  if(!relay) return 0;
+  if(!strcmp(relay,"ALL_RELAYS")) return 1;
+  const char *own=getenv("NOSTRC_URL");
+  if(!own||!own[0]) return 0;
+  size_t la=strlen(relay),lb=strlen(own);
+  while(la&&relay[la-1]=='/') la--;
+  while(lb&&own[lb-1]=='/') lb--;
+  return la==lb&&!strncmp(relay,own,la);
+}
 static void apply_vanish(store *s,const event *ev){
+  if(!vanish_applies_here(ev)) return;
   int64_t prev=hmap_get(&s->vanish,ev->pub,32,0);
   if(ev->created>prev){
     hmap_set(&s->vanish,ev->pub,32,ev->created);
@@ -885,8 +943,17 @@ static void apply_vanish(store *s,const event *ev){
   }
   for(size_t i=0;i<s->nmeta;i++){
     meta *m=&s->metas[i];
-    if(!m->deleted&&!memcmp(m->pub,ev->pub,32)&&m->created<=ev->created)
-      meta_delete(s,m);
+    if(m->deleted||m->created>ev->created||m->kind==62) continue;
+    int own=!memcmp(m->pub,ev->pub,32);
+    int wrap=0;
+    if(m->kind==1059)
+      for(int t=0;t<m->ntags;t++){
+        uint8_t p[32];
+        if(!strcmp(m->tags[t].name,"p")&&
+           !hex_decode(m->tags[t].value,strlen(m->tags[t].value),p,32)&&
+           !memcmp(p,ev->pub,32)) wrap=1;
+      }
+    if(own||wrap) meta_delete(s,m);
   }
 }
 
@@ -894,7 +961,35 @@ static void apply_vanish(store *s,const event *ev){
 static enum insert_result insert_locked(store *s,const event *ev,
                                 const char *raw,size_t rawlen){
   enum insert_result res=INS_INSERTED;
-  if(hmap_get(&s->tombstone,ev->id,32,0)){ res=INS_REJECTED; goto out; }
+  {
+    uint8_t tk[64];
+    memcpy(tk,ev->id,32); memcpy(tk+32,ev->pub,32);
+    if(hmap_get(&s->tombstone,tk,64,0)){ res=INS_REJECTED; goto out; }
+  }
+  /* NIP-09: deleting somebody else's event is rejected
+   * outright, the kind 5 itself is not stored. */
+  if(ev->kind==5){
+    for(int i=0;i<ev->ntags;i++){
+      if(!strcmp(ev->tags[i].name,"e")){
+        uint8_t target[32];
+        if(hex_decode(ev->tags[i].value,strlen(ev->tags[i].value),
+                      target,32)) continue;
+        int64_t idx=hmap_get(&s->by_id,target,32,-1);
+        if(idx>=0&&memcmp(s->metas[idx].pub,ev->pub,32)){
+          res=INS_REJECTED; goto out;
+        }
+      } else if(!strcmp(ev->tags[i].name,"a")){
+        const char *v=ev->tags[i].value;
+        const char *c1=strchr(v,':');
+        if(c1&&strlen(c1+1)>=64){
+          uint8_t pub[32];
+          if(!hex_decode(c1+1,64,pub,32)&&memcmp(pub,ev->pub,32)){
+            res=INS_REJECTED; goto out;
+          }
+        }
+      }
+    }
+  }
   int64_t vanish_ts=hmap_get(&s->vanish,ev->pub,32,0);
   if(vanish_ts&&ev->created<=vanish_ts&&ev->kind!=62){
     res=INS_REJECTED; goto out;
@@ -911,6 +1006,11 @@ static enum insert_result insert_locked(store *s,const event *ev,
   if(event_is_replaceable(ev->kind)||event_is_addressable(ev->kind)){
     ck=coord_key(ev->kind,ev->pub,
                  event_is_addressable(ev->kind)?ev->dtag:"",&clen);
+    int64_t tomb=hmap_get(&s->coord_tomb,(uint8_t*)ck,clen,0);
+    if(tomb&&ev->created<=tomb){
+      free(ck);
+      res=INS_REJECTED; goto out;
+    }
     int64_t prev=hmap_get(&s->coord,(uint8_t*)ck,clen,-1);
     if(prev>=0&&!s->metas[prev].deleted){
       meta *pm=&s->metas[prev];

@@ -35,11 +35,12 @@ add_library(nostrc SHARED
   src/buf.c src/sha256.c src/sha1.c src/hex.c
   src/config.c ${NET_SRC}
   src/event.c src/store.c src/filter.c src/query.c
-  src/count.c src/neg.c src/ws.c src/server.c src/relay.c)
+  src/count.c src/neg.c src/ws.c src/server.c src/relay.c
+  src/auth.c src/privacy.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)
 target_link_libraries(nostrc PRIVATE secp256k1 yyjson)
 if(WIN32)
-  target_link_libraries(nostrc PRIVATE ws2_32)
+  target_link_libraries(nostrc PRIVATE ws2_32 bcrypt)
   # Embed the MinGW runtime: the DLL must not need
   # libwinpthread-1.dll next to it.
   target_link_options(nostrc PRIVATE -static-libgcc)

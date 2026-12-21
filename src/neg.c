@@ -50,7 +50,7 @@ static int record_cmp(const void *a,const void *b){
 }
 
 static neg_set *set_build(store *s,const filter *f,const char *key,
-                          uint64_t version){
+                          uint64_t version,const viewer *viewer){
   neg_set *set=calloc(1,sizeof(neg_set));
   set->key=strdup(key);
   set->version=version;
@@ -92,7 +92,7 @@ static neg_set *set_build(store *s,const filter *f,const char *key,
     for(int i=0;i<nvecs;i++){
       for(size_t j=0;j<vlens[i];j++){
         const meta *m=&metas[vecs[i][j]];
-        if(!filter_match(f,m,now)) continue;
+        if(!filter_match(f,m,now)||!privacy_visible(viewer,m)) continue;
         if(set->n==cap){
           cap=cap?cap*2:1024;
           set->recs=realloc(set->recs,cap*sizeof(record));
@@ -107,7 +107,8 @@ static neg_set *set_build(store *s,const filter *f,const char *key,
     size_t nmeta;
     const meta *metas=store_metas(s,&nmeta);
     for(size_t i=0;i<nmeta;i++){
-      if(!filter_match(f,&metas[i],now)) continue;
+      if(!filter_match(f,&metas[i],now)||
+         !privacy_visible(viewer,&metas[i])) continue;
       if(set->n==cap){
         cap=cap?cap*2:4096;
         set->recs=realloc(set->recs,cap*sizeof(record));
@@ -157,7 +158,8 @@ static void set_unref(neg_set *set){
   pthread_mutex_unlock(&cache_mu);
 }
 
-neg_session *neg_open(store *s,const filter *f,const char *filter_key){
+neg_session *neg_open(store *s,const filter *f,const char *filter_key,
+                      const viewer *viewer){
   uint64_t version=store_version(s);
   pthread_mutex_lock(&cache_mu);
   neg_set *set=NULL;
@@ -167,7 +169,7 @@ neg_session *neg_open(store *s,const filter *f,const char *filter_key){
   if(set) set->refs++;
   pthread_mutex_unlock(&cache_mu);
   if(!set){
-    set=set_build(s,f,filter_key,version);
+    set=set_build(s,f,filter_key,version,viewer);
     pthread_mutex_lock(&cache_mu);
     /* drop stale entries for this key */
     neg_set **pp=&cache_head;

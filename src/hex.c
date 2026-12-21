@@ -20,7 +20,11 @@ void hex_encode(const uint8_t *in,size_t len,char *out){
   out[len*2]=0;
 }
 int is_hex64(const char *s,size_t len){
+  /* Exact lowercase hex64 (NIP-01 ids/authors/#e/#p). */
   if(len!=64) return 0;
-  for(int i=0;i<64;i++) if(nib(s[i])<0) return 0;
+  for(int i=0;i<64;i++){
+    char c=s[i];
+    if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return 0;
+  }
   return 1;
 }

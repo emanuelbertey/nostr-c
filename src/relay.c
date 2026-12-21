@@ -1,8 +1,9 @@
-/* Message dispatch: NIP-01 EVENT/REQ/CLOSE, NIP-45 COUNT,
- * NIP-77 NEG-OPEN/NEG-MSG/NEG-CLOSE. Kind semantics for
- * NIP-9/17/24/30/38/40/46/58/59/62/65/66/70/78 live in store.c
- * (deletion, vanish, expiration, replaceable/addressable)
- * and in the checks below (gift wrap, protected). */
+/* Message dispatch: NIP-01 EVENT/REQ/CLOSE, NIP-42 AUTH,
+ * NIP-45 COUNT, NIP-67 EOSE hints, NIP-77 NEG-OPEN/
+ * NEG-MSG/NEG-CLOSE. Kind semantics live in store.c
+ * (deletion, vanish, expiration, replaceable/addressable),
+ * event.c (per-kind validation), privacy.c (private-kind
+ * visibility) and the gates below. */
 #include "server.h"
 #include "buf.h"
 #include "count.h"
@@ -218,7 +219,11 @@ void relay_fanout(nostrc_relay *r,const event *ev,
     if(strlen(ev->tags[i].name)!=1) continue;
     buf key; buf_init(&key);
     buf_addc(&key,'t'); buf_addc(&key,ev->tags[i].name[0]);
-    buf_adds(&key,ev->tags[i].value);
+    if(ev->tags[i].name[0]=='t'){
+      /* Hashtags index lowercase (NIP-24). */
+      for(const char *u=ev->tags[i].value;*u;u++)
+        buf_addc(&key,(*u>='A'&&*u<='Z')?*u+32:*u);
+    } else buf_adds(&key,ev->tags[i].value);
     owned[nowned]=key.p;
     keys[nkeys]=key.p; klens[nkeys++]=key.len;
     nowned++;
@@ -235,6 +240,13 @@ void relay_fanout(nostrc_relay *r,const event *ev,
       if(node->keyhash!=h) continue; /* bucket collision */
       sub *s=node->s;
       if(s->removed||s->owner->dead||s->stamp==stamp) continue;
+      if(privacy_is_private_kind(ev->kind)){
+        viewer v=auth_snapshot(s->owner);
+        int vis=privacy_event_visible(&v,ev->kind,ev->pub,
+                                      ev->tags,ev->ntags);
+        viewer_free(&v);
+        if(!vis) continue;
+      }
       if(!filter_match_skip(&s->filters[node->fidx],&m,now,node->skip))
         continue;
       s->stamp=stamp; /* delivered: other filters need not run */
@@ -415,7 +427,23 @@ static void prepare_event(job *j){
        !hex_decode(yyjson_get_str(pubv),yyjson_get_len(pubv),light.pub,32)){
       light.created=yyjson_get_sint(createdv);
       light.kind=(int)yyjson_get_sint(kindv);
-      if(!event_check_id(obj,&light)){
+      /* An expired duplicate is rejected, not OK'd
+       * (NIP-40): fall through to the full path. */
+      int expired=0;
+      yyjson_val *tagsv=yyjson_obj_get(obj,"tags");
+      if(yyjson_is_arr(tagsv)){
+        size_t ti,tmax; yyjson_val *tag;
+        yyjson_arr_foreach(tagsv,ti,tmax,tag){
+          yyjson_val *name=yyjson_is_arr(tag)?yyjson_arr_get(tag,0):NULL;
+          yyjson_val *val=yyjson_is_arr(tag)?yyjson_arr_get(tag,1):NULL;
+          if(yyjson_is_str(name)&&yyjson_is_str(val)&&
+             yyjson_get_len(name)==10&&
+             !memcmp(yyjson_get_str(name),"expiration",10)&&
+             strtoll(yyjson_get_str(val),NULL,10)<=(int64_t)time(NULL))
+            expired=1;
+        }
+      }
+      if(!expired&&!event_check_id(obj,&light)){
         j->ev=light; j->ev_valid=1;
         j->action=ACT_DUPLICATE;
         yyjson_doc_free(doc); return;
@@ -423,8 +451,16 @@ static void prepare_event(job *j){
     }
   }
   if(event_parse(obj,&j->ev)){
-    j->action=ACT_NOTICE;
-    snprintf(j->reason,sizeof j->reason,"invalid: malformed event");
+    /* With a usable id the reply is OK false (NIP-01/20),
+     * not a bare NOTICE. */
+    yyjson_val *idv=yyjson_obj_get(obj,"id");
+    if(yyjson_is_str(idv)&&
+       !hex_decode(yyjson_get_str(idv),yyjson_get_len(idv),j->ev.id,32)){
+      j->ev_valid=1;
+      j->action=ACT_REJECT;
+    } else j->action=ACT_NOTICE;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: malformed event (NIP-01)");
     yyjson_doc_free(doc); return;
   }
   j->ev_valid=1;
@@ -447,12 +483,39 @@ static void prepare_event(job *j){
   } else if(event_verify_sig(&j->ev)){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
-  } else if(j->ev.is_protected){
+  } else if(j->ev.kind==27235){
     j->action=ACT_REJECT;
-    snprintf(j->reason,sizeof j->reason,"blocked: protected event");
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: kind 27235 is HTTP auth, not published "
+             "over WebSocket (NIP-98)");
+  } else if(j->ev.kind==22242){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: kind 22242 goes in AUTH, not EVENT (NIP-42)");
+  } else if(j->ev.expiration>0&&
+            j->ev.expiration<=(int64_t)time(NULL)){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: event expired (NIP-40)");
+  } else if(j->ev.is_protected&&
+            !auth_is_authed(j->c,j->ev.pub)){
+    j->action=ACT_AUTH_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "auth-required: protected event, only its "
+             "authenticated author may publish it (NIP-70)");
+  } else if((j->ev.kind==78||j->ev.kind==30078||
+             j->ev.kind==31234||j->ev.kind==1234||
+             j->ev.kind==10013)&&
+            !auth_is_authed(j->c,j->ev.pub)){
+    j->action=ACT_AUTH_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "auth-required: only its authenticated owner "
+             "may publish it (NIP-%s)",
+             (j->ev.kind==78||j->ev.kind==30078)?"78":"37");
   } else if(j->ev.kind==1059&&!event_tag_value(&j->ev,"p")){
     j->action=ACT_REJECT;
-    snprintf(j->reason,sizeof j->reason,"invalid: gift wrap without p tag");
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: gift wrap without p tag (NIP-59)");
   } else if(event_is_ephemeral(j->ev.kind)){
     j->action=ACT_EPHEMERAL;
   } else {
@@ -586,6 +649,10 @@ static void write_task_run(nostrc_relay *r,write_task *t){
     } else {
       if(j->action==ACT_DUPLICATE)
         send_ok(c,j->ev.id,1,"duplicate: already have this event");
+      else if(j->action==ACT_AUTH_REJECT){
+        auth_issue_challenge(c);
+        send_ok(c,j->ev.id,0,j->reason);
+      }
       else if(j->action==ACT_REJECT) send_ok(c,j->ev.id,0,j->reason);
       else if(j->action==ACT_EPHEMERAL){
         relay_fanout(r,&j->ev,j->raw,j->rawlen);
@@ -727,33 +794,62 @@ static void req_sink2(void *vctx,const uint8_t id[32],
   if(ctx->n>=REQ_BATCH||ctx->bytes>=256*1024) req_flush(ctx);
 }
 
+/* 0 ok, 1 invalid, 2 unsupported. */
 static int parse_filters(yyjson_val *arr,size_t start,
                          filter **out,int *nout){
   size_t n=yyjson_arr_size(arr);
-  if(n<=start) return -1;
+  if(n<=start) return 1;
   *nout=n-start;
-  if(*nout>50) return -1;
+  if(*nout>50) return 1;
   *out=calloc(*nout,sizeof(filter));
   for(int i=0;i<*nout;i++){
-    if(filter_parse(yyjson_arr_get(arr,start+i),&(*out)[i])){
+    int rc=filter_parse(yyjson_arr_get(arr,start+i),&(*out)[i]);
+    if(rc){
       for(int j=0;j<i;j++) filter_free(&(*out)[j]);
       free(*out);
-      return -1;
+      return rc==-2?2:1;
     }
   }
   return 0;
 }
+static const char *filter_error_reason(int rc){
+  return rc==2?"unsupported: tag filter is not #<one letter> (NIP-01)"
+              :"invalid: bad filter (NIP-01)";
+}
+static const char *auth_required_reason=
+  "auth-required: private kinds are only served to their "
+  "authenticated owner/recipient (NIP-42)";
 
 static void handle_req(conn *c,yyjson_val *arr){
   yyjson_val *idv=yyjson_arr_get(arr,1);
   if(!yyjson_is_str(idv)){ send_notice(c,"invalid: subscription id"); return; }
   char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
   filter *filters=NULL; int nfilters=0;
-  if(parse_filters(arr,2,&filters,&nfilters)){
-    send_closed(c,subid,"invalid: bad filter");
+  int prc=parse_filters(arr,2,&filters,&nfilters);
+  if(prc){
+    conn_remove_sub(c,subid);
+    send_closed(c,subid,filter_error_reason(prc));
     free(subid);
     return;
   }
+  /* Private kinds only, unauthenticated: challenge +
+   * CLOSED auth-required. Mixed public+private is
+   * served its public part with an AUTH challenge and
+   * the NIP-67 "auth" EOSE hint; a broad filter with no
+   * kinds is served silently (no unsolicited AUTH). */
+  int asks_private=privacy_asks_private(filters,nfilters);
+  int asks_public=privacy_asks_public(filters,nfilters);
+  int authed=auth_any(c);
+  if(asks_private&&!asks_public&&!authed){
+    conn_remove_sub(c,subid);
+    auth_issue_challenge(c);
+    send_closed(c,subid,auth_required_reason);
+    for(int i=0;i<nfilters;i++) filter_free(&filters[i]);
+    free(filters); free(subid);
+    return;
+  }
+  int auth_hint=asks_private&&asks_public&&!authed;
+  if(auth_hint) auth_issue_challenge(c);
   conn_remove_sub(c,subid);
   sub *s=calloc(1,sizeof(sub));
   s->owner=c; s->id=subid; s->filters=filters; s->nfilters=nfilters;
@@ -767,13 +863,24 @@ static void handle_req(conn *c,yyjson_val *arr){
   buf_adds(&ctx.prefix,"[\"EVENT\",\"");
   buf_json_escape(&ctx.prefix,subid);
   buf_adds(&ctx.prefix,"\",");
-  query_run(c->relay->store,filters,nfilters,req_sink2,&ctx);
+  viewer v=auth_snapshot(c);
+  int has_more=0;
+  query_run(c->relay->store,filters,nfilters,&v,req_sink2,&ctx,
+            &has_more);
+  viewer_free(&v);
   req_flush(&ctx);
   buf_free(&ctx.prefix);
   buf b; buf_init(&b);
   buf_adds(&b,"[\"EOSE\",\"");
   buf_json_escape(&b,subid);
-  buf_adds(&b,"\"]");
+  if(has_more||auth_hint){
+    /* NIP-67 hints as a third element. */
+    buf_adds(&b,"\",[");
+    if(has_more) buf_adds(&b,"\"more\"");
+    if(has_more&&auth_hint) buf_addc(&b,',');
+    if(auth_hint) buf_adds(&b,"\"auth\"");
+    buf_adds(&b,"]]");
+  } else buf_adds(&b,"\"]");
   conn_send(c,b.p,b.len);
   buf_free(&b);
 }
@@ -784,17 +891,27 @@ static void handle_count(conn *c,yyjson_val *arr){
   if(!yyjson_is_str(idv)){ send_notice(c,"invalid: count id"); return; }
   char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
   filter *filters=NULL; int nfilters=0;
-  if(parse_filters(arr,2,&filters,&nfilters)){
-    send_closed(c,subid,"invalid: bad filter");
+  int prc=parse_filters(arr,2,&filters,&nfilters);
+  if(prc){
+    send_closed(c,subid,filter_error_reason(prc));
     free(subid);
     return;
   }
-  long n=count_run(c->relay->store,filters,nfilters);
+  if(privacy_asks_private(filters,nfilters)&&!auth_any(c)){
+    auth_issue_challenge(c);
+    send_closed(c,subid,auth_required_reason);
+    for(int i=0;i<nfilters;i++) filter_free(&filters[i]);
+    free(filters); free(subid);
+    return;
+  }
+  viewer v=auth_snapshot(c);
+  long n=count_run(c->relay->store,filters,nfilters,&v);
+  viewer_free(&v);
   buf b; buf_init(&b);
   buf_adds(&b,"[\"COUNT\",\"");
   buf_json_escape(&b,subid);
   char tmp[64];
-  snprintf(tmp,sizeof tmp,"\",{\"count\":%ld}]",n);
+  snprintf(tmp,sizeof tmp,"\",{\"count\":%ld,\"approximate\":false}]",n);
   buf_adds(&b,tmp);
   conn_send(c,b.p,b.len);
   buf_free(&b);
@@ -803,6 +920,16 @@ static void handle_count(conn *c,yyjson_val *arr){
 }
 
 /* ---- NEG ---- */
+static void send_neg_err(conn *c,const char *subid,const char *msg){
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"NEG-ERR\",\"");
+  buf_json_escape(&b,subid);
+  buf_adds(&b,"\",\"");
+  buf_json_escape(&b,msg);
+  buf_adds(&b,"\"]");
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+}
 static void handle_neg_open(conn *c,yyjson_val *arr,const char *msg){
   yyjson_val *idv=yyjson_arr_get(arr,1);
   yyjson_val *filterv=yyjson_arr_get(arr,2);
@@ -813,8 +940,16 @@ static void handle_neg_open(conn *c,yyjson_val *arr,const char *msg){
   }
   char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
   filter f;
-  if(filter_parse(filterv,&f)){
-    send_closed(c,subid,"invalid: bad filter");
+  int frc=filter_parse(filterv,&f);
+  if(frc){
+    send_neg_err(c,subid,filter_error_reason(frc==-2?2:1));
+    free(subid);
+    return;
+  }
+  if(privacy_asks_private(&f,1)&&!auth_any(c)){
+    auth_issue_challenge(c);
+    send_neg_err(c,subid,auth_required_reason);
+    filter_free(&f);
     free(subid);
     return;
   }
@@ -832,7 +967,19 @@ static void handle_neg_open(conn *c,yyjson_val *arr,const char *msg){
     }
   }
   char *fkey=xstrndup(fstart?fstart:"{}",flen);
-  neg_session *session=neg_open(c->relay->store,&f,fkey);
+  viewer v=auth_snapshot(c);
+  if(privacy_filter_may_match_private(&f)&&v.n){
+    /* The reconciled set depends on who is asking. */
+    buf kb; buf_init(&kb);
+    buf_adds(&kb,fkey);
+    for(int i=0;i<v.n;i++){
+      char pubhex[65]; hex_encode(v.pubs[i],32,pubhex);
+      buf_addc(&kb,'|'); buf_adds(&kb,pubhex);
+    }
+    free(fkey); fkey=kb.p;
+  }
+  neg_session *session=neg_open(c->relay->store,&f,fkey,&v);
+  viewer_free(&v);
   free(fkey);
   filter_free(&f);
   /* replace previous session with same id */
@@ -853,7 +1000,7 @@ static void handle_neg_open(conn *c,yyjson_val *arr,const char *msg){
   char *reply=neg_reconcile(session,initial,&err);
   free(initial);
   if(err){
-    send_closed(c,subid,"invalid: bad negentropy message");
+    send_neg_err(c,subid,"invalid: bad negentropy message (NIP-77)");
     return;
   }
   if(reply){
@@ -880,7 +1027,7 @@ static void handle_neg_msg(conn *c,yyjson_val *arr){
   for(neg_entry *e=c->negs;e;e=e->next)
     if(!strcmp(e->id,subid)) entry=e;
   if(!entry){
-    send_closed(c,subid,"invalid: unknown negentropy session");
+    send_neg_err(c,subid,"closed: unknown negentropy session (NIP-77)");
     free(subid);
     return;
   }
@@ -889,7 +1036,7 @@ static void handle_neg_msg(conn *c,yyjson_val *arr){
   char *reply=neg_reconcile(entry->session,initial,&err);
   free(initial);
   if(err){
-    send_closed(c,subid,"invalid: bad negentropy message");
+    send_neg_err(c,subid,"invalid: bad negentropy message (NIP-77)");
     free(subid);
     return;
   }
@@ -922,6 +1069,41 @@ static void handle_neg_close(conn *c,yyjson_val *arr){
   free(subid);
 }
 
+/* ---- AUTH (NIP-42) ---- */
+static void handle_auth(conn *c,yyjson_val *arr){
+  yyjson_val *obj=yyjson_arr_get(arr,1);
+  event ev;
+  if(!obj||event_parse(obj,&ev)){
+    send_notice(c,"invalid: malformed AUTH event (NIP-42)");
+    return;
+  }
+  const char *reason=NULL;
+  char challenge[65];
+  int64_t now=(int64_t)time(NULL);
+  if(ev.kind!=22242)
+    reason="invalid: AUTH must be kind 22242 (NIP-42)";
+  else if(!auth_challenge(c,challenge))
+    reason="auth-required: no AUTH challenge on this connection (NIP-42)";
+  else if(!event_tag_value(&ev,"challenge")||
+          strcmp(event_tag_value(&ev,"challenge"),challenge))
+    reason="invalid: challenge does not match (NIP-42)";
+  else if(!event_tag_value(&ev,"relay")||
+          (strncmp(event_tag_value(&ev,"relay"),"ws://",5)&&
+           strncmp(event_tag_value(&ev,"relay"),"wss://",6)))
+    reason="invalid: AUTH needs a ws/wss relay tag (NIP-42)";
+  else if(now-ev.created>600||ev.created-now>600)
+    reason="invalid: AUTH event is not recent (NIP-42)";
+  else if(event_verify(obj,&ev))
+    reason="invalid: bad id or signature (NIP-42)";
+  if(reason){
+    send_ok(c,ev.id,0,reason);
+  } else {
+    auth_record(c,ev.pub);
+    send_ok(c,ev.id,1,"");
+  }
+  event_free(&ev);
+}
+
 /* Query stage (query_threads): REQ/COUNT/NEG/CLOSE and
  * JSON assembly of answers. Runs only when every earlier
  * message from this conn has completed (sequencer). */
@@ -942,6 +1124,7 @@ static void execute_other(conn *c,char *msg,size_t len){
   }
   const char *type=yyjson_get_str(typev);
   if(!strcmp(type,"REQ")) handle_req(c,root);
+  else if(!strcmp(type,"AUTH")) handle_auth(c,root);
   else if(!strcmp(type,"COUNT")) handle_count(c,root);
   else if(!strcmp(type,"CLOSE")){
     yyjson_val *idv=yyjson_arr_get(root,1);

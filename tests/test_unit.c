@@ -84,28 +84,39 @@ int main(void){
   CHECK(raw&&rawlen==flen&&!memcmp(raw,fixture,flen));
   free(raw);
 
-  /* Query by kind and by tag. */
+  /* Query by kind and by tag. The fixture is a gift wrap
+   * (kind 1059): only its p recipient may see it. */
+  viewer recipient={NULL,0};
+  recipient.pubs=malloc(sizeof(*recipient.pubs));
+  CHECK(hex_decode(event_tag_value(&ev,"p"),64,
+                   recipient.pubs[0],32)==0);
+  recipient.n=1;
   filter f;
   yyjson_doc *fdoc=yyjson_read("{\"kinds\":[1059],\"limit\":10}",27,0);
   CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
   sink_count=0;
-  query_run(s,&f,1,counting_sink,NULL);
+  query_run(s,&f,1,&recipient,counting_sink,NULL,NULL);
   CHECK(sink_count==1);
-  CHECK(count_run(s,&f,1)==1);
+  CHECK(count_run(s,&f,1,&recipient)==1);
+  /* Anonymous viewer does not see the gift wrap. */
+  sink_count=0;
+  query_run(s,&f,1,NULL,counting_sink,NULL,NULL);
+  CHECK(sink_count==0);
+  CHECK(count_run(s,&f,1,NULL)==0);
   filter_free(&f); yyjson_doc_free(fdoc);
 
   fdoc=yyjson_read("{\"kinds\":[1]}",13,0);
   CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
   sink_count=0;
-  query_run(s,&f,1,counting_sink,NULL);
+  query_run(s,&f,1,NULL,counting_sink,NULL,NULL);
   CHECK(sink_count==0);
-  CHECK(count_run(s,&f,1)==0);
+  CHECK(count_run(s,&f,1,NULL)==0);
   filter_free(&f); yyjson_doc_free(fdoc);
 
   /* Negentropy: client with the same set gets Skip. */
   fdoc=yyjson_read("{}",2,0);
   CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
-  neg_session *ns=neg_open(s,&f,"{}");
+  neg_session *ns=neg_open(s,&f,"{}",&recipient);
   CHECK(ns!=NULL);
   /* Build the opening message for the same one-event set:
    * version, bound infinity (0), prefix len 0, mode 1,
@@ -129,7 +140,7 @@ int main(void){
   sha256(empty_data,33,fp);
   memcpy(msg+4,fp,16);
   hex_encode(msg,sizeof msg,msg_hex);
-  neg_session *ns2=neg_open(s,&f,"{}");
+  neg_session *ns2=neg_open(s,&f,"{}",&recipient);
   reply=neg_reconcile(ns2,msg_hex,&err);
   CHECK(!err&&reply!=NULL);
   CHECK(strstr(reply,"61000002")!=NULL);
@@ -167,7 +178,7 @@ int main(void){
       fdoc=yyjson_read(queries[q],strlen(queries[q]),0);
       CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
       sink_count=0;
-      query_run(s,&f,1,recording_sink,NULL);
+      query_run(s,&f,1,NULL,recording_sink,NULL,NULL);
       CHECK(sink_count==want_n[q]);
       for(int k=0;k<want_n[q];k++){
         int d=want_top[q]-k;          /* created offset */
