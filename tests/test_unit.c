@@ -65,7 +65,7 @@ int main(void){
   CHECK(event_verify(yyjson_doc_get_root(doc),&bad)!=0);
 
   /* Store round-trip in a temp dir. */
-  char dir[]="/tmp/nostrc-test-XXXXXX";
+  char dir[]="nostrc-test-XXXXXX";
   CHECK(mkdtemp(dir)!=NULL);
   store *s=store_open(dir);
   CHECK(s!=NULL);

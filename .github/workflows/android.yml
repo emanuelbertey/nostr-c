@@ -33,6 +33,8 @@ jobs:
 
       - name: Verify no shared C++ runtime dependency
         run: |
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            build/libnostrc.so
           ls -l build/libnostrc.so
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
             -d build/libnostrc.so | tee needed.txt
