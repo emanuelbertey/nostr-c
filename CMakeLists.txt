@@ -40,7 +40,8 @@ add_library(nostrc SHARED
   src/search.c src/validate.c
   src/validate2.c src/validate3.c src/validate4.c
   src/validate5.c src/validate6.c src/validate7.c
-  src/validate8.c src/httpauth.c src/admin.c
+  src/validate8.c src/validate9.c src/validate10.c
+  src/httpauth.c src/admin.c
   src/identity.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)
 target_link_libraries(nostrc PRIVATE secp256k1 yyjson)

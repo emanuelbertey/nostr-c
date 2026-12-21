@@ -133,6 +133,9 @@ static int validate_generic_tags(const event *ev,const char **reason){
    * namespaces, every l tag must name one of them; with
    * no L tag the namespace is implicitly "ugc". */
   int has_L=count_tag(ev,"L")>0;
+  /* Kind 1337 (NIP-C0) uses l for the code language, not
+   * a label, so the namespace rule does not apply there. */
+  if(ev->kind==1337) has_L=0;
   for(int i=0;i<ev->ntags;i++){
     const tagv *t=&ev->tags[i];
     if(!strcmp(t->name,"L")&&!t->value[0])
@@ -188,8 +191,9 @@ static int validate_generic_tags(const event *ev,const char **reason){
         FAIL("invalid: more than one content-warning tag (NIP-36)");
       if(t->nelems>2||(t->nelems==2&&!trimmed_nonempty(t->value)))
         FAIL("invalid: content-warning tag shape (NIP-36)");
-    } else if(!strcmp(t->name,"q")){
-      /* NIP-18 quote: event id or addressable coordinate. */
+    } else if(!strcmp(t->name,"q")&&ev->kind!=9){
+      /* NIP-18 quote: event id or addressable coordinate.
+       * Kind 9 replies are NIP-C7 and checked there. */
       if(!is_hex64_str(t->value)&&parse_coord(t->value,NULL)<0)
         FAIL("invalid: q tag is not an event id or coordinate (NIP-18)");
     }
@@ -398,6 +402,7 @@ int validate_kinds(const event *ev,const char **reason){
   if(validate_generic_tags(ev,reason)) return -1;
   if(validate_generic6(ev,reason)) return -1;
   if(validate_generic7(ev,reason)) return -1;
+  if(validate_generic9(ev,reason)) return -1;
   if((ev->kind==1||ev->kind==17)&&
      validate_external(ev,reason)) return -1;
   const tagv *e=first_tag(ev,"e");
@@ -594,6 +599,11 @@ int validate_kinds(const event *ev,const char **reason){
     if(r!=1) return r;
     r=validate_kinds3(ev,reason);
     if(r!=1) return r;
+    /* Tenth group before NIP-22 comments: geocache
+     * archived logs (1111) are NIP-CC, the rest of the
+     * comments fall through to validate4.c. */
+    r=validate_kinds10(ev,reason);
+    if(r!=1) return r;
     r=validate_kinds4(ev,reason);
     if(r!=1) return r;
     r=validate_kinds5(ev,reason);
@@ -601,6 +611,10 @@ int validate_kinds(const event *ev,const char **reason){
     r=validate_kinds6(ev,reason);
     if(r!=1) return r;
     r=validate_kinds7(ev,reason);
+    if(r!=1) return r;
+    /* Ninth group before DVM kinds: the 5128 site
+     * snapshot sits inside the 5000-5999 job range. */
+    r=validate_kinds9(ev,reason);
     if(r!=1) return r;
     r=validate_kinds8(ev,reason);
     return r==1?0:r;

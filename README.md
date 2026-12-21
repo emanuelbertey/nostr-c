@@ -12,9 +12,12 @@ engine dependency. The relay binary is `nostrc`.
 Implemented NIPs (only these): 1, 2, 3, 4, 5, 7, 8, 9, 10,
 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27,
 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 45,
-46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
-64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82, 84,
-85, 86, 87, 88, 89, 90, 92, 94, 96, 98, 99.
+46, 47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+62, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82,
+84, 85, 86, 87, 88, 89, 90, 92, 94, 96, 98, 99, plus the
+lettered extensions 5A, 7D, A0, A3, A4, B0, B7, C0, C7, CC,
+CD and F4 (declared in NIP-11 as
+`supported_nip_extensions`).
 
 Proof of work (NIP-13) is off by default; set
 `NOSTRC_MIN_POW` to the minimum leading zero bits required
@@ -43,7 +46,13 @@ kind 28934 and the claim, leave with 28936). Cashu
 wallet/nutzap (NIP-60/61),
 ecash mint discovery (NIP-87), data vending machines
 (NIP-90) and HTTP file storage server lists (NIP-96) are
-shape-validated on insert like the other kinds.
+shape-validated on insert like the other kinds, as are
+proxy tags (NIP-48), static sites (5A), forum threads
+(7D), voice messages (A0), payment targets (A3), public
+messages (A4), web bookmarks (B0), Blossom server lists
+(B7), code snippets (C0), chat messages (C7), geocaching
+(CC, embedded verification events included), slash
+commands (CD) and podcasts (F4).
 
 Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 24133, 23194-23197) are only served to their authenticated

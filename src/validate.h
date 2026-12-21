@@ -12,8 +12,9 @@
  * (NIP-54/56/64/72), validate4.c (NIP-22/23/53/68/71/
  * 73/88/99), validate5.c (NIP-15/28/69/82),
  * validate6.c (NIP-84/85/89/94) and validate7.c
- * (NIP-47/57/75) and validate8.c (NIP-60/61/87/90/96)
- * for their kinds.
+ * (NIP-47/57/75), validate8.c (NIP-60/61/87/90/96),
+ * validate9.c (NIP-5A/7D/A0/A4/B0/B7) and validate10.c
+ * (NIP-C0/C7/CC/CD/F4) for their kinds.
  * 0 ok, -1 invalid; *reason gets a static message. */
 int validate_kinds(const event *ev, const char **reason);
 /* Later groups: 0 ok, -1 invalid, 1 not handled. */
@@ -24,6 +25,11 @@ int validate_kinds5(const event *ev, const char **reason);
 int validate_kinds6(const event *ev, const char **reason);
 int validate_kinds7(const event *ev, const char **reason);
 int validate_kinds8(const event *ev, const char **reason);
+int validate_kinds9(const event *ev, const char **reason);
+int validate_kinds10(const event *ev, const char **reason);
+/* Generic tags from the ninth group: NIP-48 proxy,
+ * NIP-A3 payto. 0 ok, -1 invalid. */
+int validate_generic9(const event *ev, const char **reason);
 /* Generic tags from the sixth group: NIP-92 imeta,
  * NIP-89 client, NIP-05 identifier. 0 ok, -1 invalid. */
 int validate_generic6(const event *ev, const char **reason);
