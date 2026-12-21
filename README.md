@@ -12,9 +12,9 @@ engine dependency. The relay binary is `nostrc`.
 Implemented NIPs (only these): 1, 2, 3, 4, 5, 7, 8, 9, 10,
 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27,
 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 45, 46,
-47, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 62, 64, 65, 66,
-67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82, 84, 85, 88, 89,
-92, 94, 99.
+47, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64,
+65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82, 84, 85,
+87, 88, 89, 90, 92, 94, 96, 98, 99.
 
 Proof of work (NIP-13) is off by default; set
 `NOSTRC_MIN_POW` to the minimum leading zero bits required
@@ -24,6 +24,16 @@ the `nonce` tag included) and reported as
 events (NIP-26) are verified on insert, and `search`
 filters (NIP-50) match every term case-insensitively and
 rank by term occurrences.
+
+The management RPC endpoint accepts POSTs with
+`Content-Type: application/nostr+json+rpc` authorized by a
+NIP-98 kind 27235 token (exact URL, method and payload
+hash, one minute old at most) from a pubkey listed in
+`NOSTRC_ADMINS` (comma/space separated hex); it currently
+serves `supportedmethods`. Cashu wallet/nutzap (NIP-60/61),
+ecash mint discovery (NIP-87), data vending machines
+(NIP-90) and HTTP file storage server lists (NIP-96) are
+shape-validated on insert like the other kinds.
 
 Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 24133, 23194-23197) are only served to their authenticated

@@ -7,6 +7,7 @@
 #include "server.h"
 #include "buf.h"
 #include "pow.h"
+#include "httpauth.h"
 #include "ws.h"
 #include "../include/nostrc.h"
 #include "compat.h"
@@ -35,7 +36,7 @@ static const char *nip11_json(void){
     snprintf(json,sizeof json,
       "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
       "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
-      "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,42,45,46,47,50,51,52,53,54,55,56,57,58,59,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,88,89,92,94,99],"
+      "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,42,45,46,47,50,51,52,53,54,55,56,57,58,59,60,61,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,87,88,89,90,92,94,96,98,99],"
       "\"limitation\":{\"max_message_length\":262144,"
       "\"max_subscriptions\":200,\"max_filters\":50,"
       "\"max_limit\":5000,\"min_pow_difficulty\":%d,"
@@ -331,6 +332,25 @@ static int conn_process_http(conn *c){
   const char *up=header_value(c->in.p,"Upgrade",upgrade,sizeof upgrade);
   int is_ws=up&&strcasestr(up,"websocket")&&
             header_value(c->in.p,"Sec-WebSocket-Key",key,sizeof key);
+  /* Management RPC (NIP-98 auth): POST with the RPC
+   * content type. Wait for the whole body before
+   * answering; the payload hash covers it. */
+  char method[16]="",target[2048]="";
+  char ctype[128]="",host[512]="",auth[8192]="",clen[32]="";
+  int is_rpc=0;
+  size_t bodylen=0;
+  if(!is_ws&&sscanf(c->in.p,"%15s %2047s",method,target)==2&&
+     !strcmp(method,"POST")&&
+     header_value(c->in.p,"Content-Type",ctype,sizeof ctype)&&
+     strcasestr(ctype,"application/nostr+json+rpc")){
+    is_rpc=1;
+    header_value(c->in.p,"Host",host,sizeof host);
+    header_value(c->in.p,"Authorization",auth,sizeof auth);
+    if(header_value(c->in.p,"Content-Length",clen,sizeof clen))
+      bodylen=(size_t)strtoull(clen,NULL,10);
+    if(bodylen>1048576){ c->in.p[hlen-2]=saved; return -1; }
+    if(c->in.len<hlen+bodylen){ c->in.p[hlen-2]=saved; return 0; }
+  }
   c->in.p[hlen-2]=saved;
   if(is_ws){
     char accept[64];
@@ -346,6 +366,30 @@ static int conn_process_http(conn *c){
     pthread_mutex_unlock(&c->write_mu);
     conn_mark_dirty(c);
     c->state=1;
+  } else if(is_rpc){
+    char json[512];
+    int status=httpauth_rpc(method,target,host,auth,
+                            c->in.p+hlen,bodylen,
+                            json,sizeof json);
+    const char *text=status==200?"OK":
+                     status==401?"Unauthorized":"Bad Request";
+    char reply[1024];
+    int n=snprintf(reply,sizeof reply,
+      "HTTP/1.1 %d %s\r\n"
+      "Content-Type: application/nostr+json+rpc\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+      status,text,strlen(json),json);
+    pthread_mutex_lock(&c->write_mu);
+    out_add_locked(c,reply,n);
+    pthread_mutex_unlock(&c->write_mu);
+    c->state=2;
+    c->close_after_flush=1;
+    conn_mark_dirty(c);
+    memmove(c->in.p,c->in.p+hlen+bodylen,
+            c->in.len-hlen-bodylen);
+    c->in.len-=hlen+bodylen;
+    return 0;
   } else {
     char reply[2048];
     const char *info=nip11_json();

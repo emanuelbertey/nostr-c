@@ -601,6 +601,8 @@ int validate_kinds(const event *ev,const char **reason){
     r=validate_kinds6(ev,reason);
     if(r!=1) return r;
     r=validate_kinds7(ev,reason);
+    if(r!=1) return r;
+    r=validate_kinds8(ev,reason);
     return r==1?0:r;
   }
   }

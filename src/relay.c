@@ -659,7 +659,8 @@ static void write_task_run(nostrc_relay *r,write_task *t){
             send_ok(c,seg[i]->ev.id,1,"duplicate: have a newer event");
             break;
           case INS_REJECTED:
-            send_ok(c,seg[i]->ev.id,0,"blocked: deleted, vanished or expired");
+            send_ok(c,seg[i]->ev.id,0,"blocked: deleted (NIP-09), vanished (NIP-62) "
+                    "or expired (NIP-40)");
             break;
           case INS_REJECTED_DELETE:
             send_ok(c,seg[i]->ev.id,0,"blocked: cannot delete another "
@@ -752,7 +753,8 @@ void *relay_write_loop(void *arg){
             send_ok(c,j->ev.id,0,"blocked: cannot delete another "
                     "author's event (NIP-09)");
           else
-            send_ok(c,j->ev.id,0,"blocked: deleted, vanished or expired");
+            send_ok(c,j->ev.id,0,"blocked: deleted (NIP-09), vanished (NIP-62) "
+                    "or expired (NIP-40)");
           last=j->seq;
         }
         pthread_mutex_lock(&r->pipe_mu);
