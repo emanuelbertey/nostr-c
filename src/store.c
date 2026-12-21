@@ -74,7 +74,15 @@ static void hmap_set(hmap *m,const uint8_t *key,size_t klen,int64_t val){
   hmap_slot(m,key,klen,1)->val=val;
 }
 
-typedef struct { int32_t *v; size_t n, cap; } idxvec;
+/* RAM index vector: main run [0,sorted_n) plus a small
+ * sorted tail [sorted_n,n), both newest-first. Inserts go
+ * into the tail (binary search + memmove of at most
+ * IDX_TAIL_MAX entries); a full tail merges into the main
+ * run, so insert stays amortized O(n/IDX_TAIL_MAX) moves
+ * instead of O(n) for a fully sorted vector, and REQ
+ * merges two sorted runs with no scan. */
+#define IDX_TAIL_MAX 256
+typedef struct { int32_t *v; size_t n, cap, sorted_n; } idxvec;
 
 struct store {
   leveldb_t *db;
@@ -96,6 +104,9 @@ struct store {
   hmap idx_tag;      /* name+value -> vec index */
   hmap idx_kind;     /* kind(4) -> vec index */
   hmap idx_author;   /* pub -> vec index */
+  hmap idx_author_kind; /* pub+kind(4) -> vec index */
+  idxvec idx_all;    /* every meta, newest-first */
+  int building;      /* open-time rebuild: append, sort once */
   long total;
   /* raw cache: FIFO eviction queue of meta indices */
   pthread_mutex_t cache_mu;
@@ -184,8 +195,67 @@ static void counters_add(store *s,const meta *m,int64_t delta){
 }
 
 /* ---- RAM index vectors ---- */
-static void idx_add(store *s,hmap *m,const uint8_t *key,size_t klen,
-                    int32_t meta_idx){
+/* Newest-first order: created_at desc, then id asc (the
+ * order the old LevelDB index keys produced). */
+static int meta_order(store *s,int32_t a,int32_t b){
+  const meta *ma=&s->metas[a],*mb=&s->metas[b];
+  if(ma->created!=mb->created) return ma->created>mb->created?-1:1;
+  return memcmp(ma->id,mb->id,32);
+}
+static void idxvec_reserve(idxvec *vec,size_t need){
+  if(vec->cap<need){
+    vec->cap=vec->cap?vec->cap*2:4;
+    while(vec->cap<need) vec->cap*=2;
+    vec->v=realloc(vec->v,vec->cap*sizeof(int32_t));
+  }
+}
+static void idxvec_merge_tail(store *s,idxvec *vec){
+  if(vec->sorted_n==vec->n) return;
+  int32_t *tmp=malloc(vec->n*sizeof(int32_t));
+  size_t a=0,b=vec->sorted_n,w=0;
+  while(a<vec->sorted_n&&b<vec->n)
+    tmp[w++]=meta_order(s,vec->v[a],vec->v[b])<=0?vec->v[a++]:vec->v[b++];
+  while(a<vec->sorted_n) tmp[w++]=vec->v[a++];
+  while(b<vec->n) tmp[w++]=vec->v[b++];
+  memcpy(vec->v,tmp,vec->n*sizeof(int32_t));
+  free(tmp);
+  vec->sorted_n=vec->n;
+}
+static void idxvec_add(store *s,idxvec *vec,int32_t meta_idx){
+  idxvec_reserve(vec,vec->n+1);
+  if(s->building){ vec->v[vec->n++]=meta_idx; return; }
+  /* insertion into the sorted tail */
+  size_t lo=vec->sorted_n,hi=vec->n;
+  while(lo<hi){
+    size_t mid=lo+(hi-lo)/2;
+    if(meta_order(s,vec->v[mid],meta_idx)<=0) lo=mid+1;
+    else hi=mid;
+  }
+  memmove(vec->v+lo+1,vec->v+lo,(vec->n-lo)*sizeof(int32_t));
+  vec->v[lo]=meta_idx;
+  vec->n++;
+  if(vec->n-vec->sorted_n>IDX_TAIL_MAX) idxvec_merge_tail(s,vec);
+}
+/* Bottom-up mergesort for the open-time rebuild. */
+static void idxvec_sort(store *s,idxvec *vec){
+  if(vec->n<2){ vec->sorted_n=vec->n; return; }
+  int32_t *tmp=malloc(vec->n*sizeof(int32_t));
+  for(size_t width=1;width<vec->n;width*=2){
+    for(size_t lo=0;lo<vec->n;lo+=2*width){
+      size_t mid=lo+width<vec->n?lo+width:vec->n;
+      size_t hi=lo+2*width<vec->n?lo+2*width:vec->n;
+      size_t a=lo,b=mid,w=lo;
+      while(a<mid&&b<hi)
+        tmp[w++]=meta_order(s,vec->v[a],vec->v[b])<=0?vec->v[a++]:vec->v[b++];
+      while(a<mid) tmp[w++]=vec->v[a++];
+      while(b<hi) tmp[w++]=vec->v[b++];
+    }
+    memcpy(vec->v,tmp,vec->n*sizeof(int32_t));
+  }
+  free(tmp);
+  vec->sorted_n=vec->n;
+}
+static idxvec *idx_slot(store *s,hmap *m,const uint8_t *key,size_t klen){
   int64_t vi=hmap_get(m,key,klen,-1);
   if(vi<0){
     if(s->nvecs==s->capvecs){
@@ -194,21 +264,32 @@ static void idx_add(store *s,hmap *m,const uint8_t *key,size_t klen,
     }
     vi=(int64_t)s->nvecs++;
     s->vecs[vi].v=NULL; s->vecs[vi].n=s->vecs[vi].cap=0;
+    s->vecs[vi].sorted_n=0;
     hmap_set(m,key,klen,vi);
   }
-  idxvec *vec=&s->vecs[vi];
-  if(vec->n==vec->cap){
-    vec->cap=vec->cap?vec->cap*2:4;
-    vec->v=realloc(vec->v,vec->cap*sizeof(int32_t));
-  }
-  vec->v[vec->n++]=meta_idx;
+  return &s->vecs[vi];
+}
+static void idx_add(store *s,hmap *m,const uint8_t *key,size_t klen,
+                    int32_t meta_idx){
+  /* idx_slot may realloc s->vecs; take the pointer after. */
+  idxvec *vec=idx_slot(s,m,key,klen);
+  idxvec_add(s,vec,meta_idx);
 }
 static void index_add(store *s,const meta *m,int32_t meta_idx){
   uint8_t k4[4]; put_be32(k4,(uint32_t)m->kind);
+  idxvec_add(s,&s->idx_all,meta_idx);
   idx_add(s,&s->idx_kind,k4,4,meta_idx);
   idx_add(s,&s->idx_author,m->pub,32,meta_idx);
+  uint8_t ak[36]; memcpy(ak,m->pub,32); memcpy(ak+32,k4,4);
+  idx_add(s,&s->idx_author_kind,ak,36,meta_idx);
   for(int i=0;i<m->ntags;i++){
     if(strlen(m->tags[i].name)!=1) continue;
+    /* same tag twice on one event indexes once */
+    int dup=0;
+    for(int j=0;j<i;j++)
+      if(!strcmp(m->tags[j].name,m->tags[i].name)&&
+         !strcmp(m->tags[j].value,m->tags[i].value)){ dup=1; break; }
+    if(dup) continue;
     size_t vl=strlen(m->tags[i].value);
     uint8_t tk_stack[256];
     uint8_t *tk=vl+1<=sizeof tk_stack?tk_stack:malloc(vl+1);
@@ -218,12 +299,48 @@ static void index_add(store *s,const meta *m,int32_t meta_idx){
     if(tk!=tk_stack) free(tk);
   }
 }
+static int ramvec_get(store *s,hmap *m,const uint8_t *key,size_t klen,
+                      ramvec *out){
+  int64_t vi=hmap_get(m,key,klen,-1);
+  if(vi<0){ out->v=NULL; out->sorted_n=out->n=0; return 0; }
+  out->v=s->vecs[vi].v;
+  out->sorted_n=s->vecs[vi].sorted_n;
+  out->n=s->vecs[vi].n;
+  return 1;
+}
+int store_ramvec_all(store *s,ramvec *out){
+  out->v=s->idx_all.v;
+  out->sorted_n=s->idx_all.sorted_n;
+  out->n=s->idx_all.n;
+  return 1;
+}
+int store_ramvec_tag(store *s,char name,const char *value,ramvec *out){
+  size_t vl=strlen(value);
+  uint8_t tk_stack[256];
+  uint8_t *tk=vl+1<=sizeof tk_stack?tk_stack:malloc(vl+1);
+  tk[0]=name; memcpy(tk+1,value,vl);
+  int r=ramvec_get(s,&s->idx_tag,tk,vl+1,out);
+  if(tk!=tk_stack) free(tk);
+  return r;
+}
+int store_ramvec_kind(store *s,int kind,ramvec *out){
+  uint8_t k4[4]; put_be32(k4,(uint32_t)kind);
+  return ramvec_get(s,&s->idx_kind,k4,4,out);
+}
+int store_ramvec_author(store *s,const uint8_t pub[32],ramvec *out){
+  return ramvec_get(s,&s->idx_author,pub,32,out);
+}
+int store_ramvec_author_kind(store *s,const uint8_t pub[32],int kind,
+                             ramvec *out){
+  uint8_t ak[36]; memcpy(ak,pub,32); put_be32(ak+32,(uint32_t)kind);
+  return ramvec_get(s,&s->idx_author_kind,ak,36,out);
+}
 static const int32_t *index_get(store *s,hmap *m,const uint8_t *key,
                                 size_t klen,size_t *count){
-  int64_t vi=hmap_get(m,key,klen,-1);
-  if(vi<0){ *count=0; return NULL; }
-  *count=s->vecs[vi].n;
-  return s->vecs[vi].v;
+  ramvec rv;
+  if(!ramvec_get(s,m,key,klen,&rv)){ *count=0; return NULL; }
+  *count=rv.n;
+  return rv.v;
 }
 const int32_t *store_index_tag(store *s,char name,const char *value,
                                size_t *count){
@@ -299,7 +416,7 @@ store *store_open(const char *dir){
   hmap_init(&s->cnt_authorkind); hmap_init(&s->cnt_tag);
   hmap_init(&s->cnt_kind_tag);
   hmap_init(&s->idx_tag); hmap_init(&s->idx_kind);
-  hmap_init(&s->idx_author);
+  hmap_init(&s->idx_author); hmap_init(&s->idx_author_kind);
   s->opts=leveldb_options_create();
   leveldb_options_set_create_if_missing(s->opts,1);
   leveldb_options_set_write_buffer_size(s->opts,256<<20);
@@ -328,6 +445,7 @@ store *store_open(const char *dir){
       hmap_set(&s->vanish,(const uint8_t*)k+1,32,(int64_t)ts);
     }
   }
+  s->building=1;
   for(leveldb_iter_seek(it,"c",1);leveldb_iter_valid(it);leveldb_iter_next(it)){
     size_t klen,vlen; const char *k=leveldb_iter_key(it,&klen);
     if(klen!=41||k[0]!='c') break;
@@ -364,6 +482,11 @@ store *store_open(const char *dir){
     yyjson_doc_free(doc);
   }
   leveldb_iter_destroy(it);
+  /* Sort every RAM index vector once; inserts after this
+   * maintain order through the sorted tail. */
+  idxvec_sort(s,&s->idx_all);
+  for(size_t i=0;i<s->nvecs;i++) idxvec_sort(s,&s->vecs[i]);
+  s->building=0;
   return s;
 }
 
@@ -419,8 +542,15 @@ const char *store_get_raw_borrow(store *s,const uint8_t id[32],
   *pin=-1;
   const meta *cm=store_meta_by_id(s,id);
   if(!cm) return NULL;
-  meta *m=(meta*)cm;
-  int32_t idx=(int32_t)(m-s->metas);
+  return store_get_raw_borrow_idx(s,(int32_t)(cm-s->metas),len,pin);
+}
+const char *store_get_raw_borrow_idx(store *s,int32_t idx,
+                                     size_t *len,int32_t *pin){
+  *pin=-1;
+  if(idx<0||(size_t)idx>=s->nmeta) return NULL;
+  meta *m=&s->metas[idx];
+  if(m->deleted) return NULL;
+  const uint8_t *id=m->id;
   pthread_mutex_lock(&s->cache_mu);
   if(m->raw_cache){
     m->raw_refs++;
@@ -682,75 +812,4 @@ void store_insert_batch(store *s,insert_item *items,int n){
   }
   leveldb_writebatch_destroy(batch);
   pthread_rwlock_unlock(&s->lock);
-}
-
-/* ---- index streams ---- */
-struct stream {
-  store *s;
-  leveldb_iterator_t *it;
-  char *prefix; size_t plen;
-  char *seek; size_t seeklen; /* prefix + inv_created(until) */
-  int started, done;
-  size_t id_off;      /* offset of id inside key */
-  size_t created_off; /* offset of inv_created inside key */
-};
-static stream *stream_new(store *s,const char *prefix,size_t plen,
-                          size_t created_off,size_t id_off,int64_t until){
-  stream *st=calloc(1,sizeof(stream));
-  st->s=s; st->plen=plen;
-  st->prefix=malloc(plen); memcpy(st->prefix,prefix,plen);
-  st->created_off=created_off; st->id_off=id_off;
-  if(until>0){
-    /* inv_created(until) is the first key at or before
-     * until in newest-first order. */
-    st->seeklen=plen+8;
-    st->seek=malloc(st->seeklen);
-    memcpy(st->seek,prefix,plen);
-    put_be64((uint8_t*)st->seek+plen,inv_created(until));
-  }
-  st->it=leveldb_create_iterator(s->db,s->ropts);
-  return st;
-}
-stream *store_stream_created(store *s,int64_t until){
-  return stream_new(s,"c",1,1,9,until);
-}
-stream *store_stream_kind(store *s,int kind,int64_t until){
-  char p[5]; p[0]='k'; put_be32((uint8_t*)p+1,(uint32_t)kind);
-  return stream_new(s,p,5,5,13,until);
-}
-stream *store_stream_author(store *s,const uint8_t pub[32],int64_t until){
-  char p[33]; p[0]='a'; memcpy(p+1,pub,32);
-  return stream_new(s,p,33,33,41,until);
-}
-stream *store_stream_tag(store *s,char name,const char *value,int64_t until){
-  size_t vl=strlen(value);
-  char *p=malloc(vl+3);
-  p[0]='t'; p[1]=name; memcpy(p+2,value,vl); p[2+vl]=0;
-  stream *st=stream_new(s,p,vl+3,vl+3,vl+11,until);
-  free(p);
-  return st;
-}
-int stream_next(stream *st,uint8_t id[32],int64_t *created,
-                const char **raw,size_t *rawlen){
-  if(st->done) return 0;
-  if(!st->started){
-    if(st->seek) leveldb_iter_seek(st->it,st->seek,st->seeklen);
-    else leveldb_iter_seek(st->it,st->prefix,st->plen);
-    st->started=1;
-  } else leveldb_iter_next(st->it);
-  if(!leveldb_iter_valid(st->it)){ st->done=1; return 0; }
-  size_t klen; const char *k=leveldb_iter_key(st->it,&klen);
-  if(klen<st->plen||memcmp(k,st->prefix,st->plen)){ st->done=1; return 0; }
-  uint64_t inv=0;
-  for(int i=0;i<8;i++) inv=(inv<<8)|(uint8_t)k[st->created_off+i];
-  *created=(int64_t)(INT64_MAX-(int64_t)inv);
-  memcpy(id,k+st->id_off,32);
-  if(st->prefix[0]=='c'){
-    *raw=leveldb_iter_value(st->it,rawlen);
-  } else { *raw=NULL; *rawlen=0; }
-  return 1;
-}
-void stream_close(stream *st){
-  leveldb_iter_destroy(st->it);
-  free(st->prefix); free(st->seek); free(st);
 }

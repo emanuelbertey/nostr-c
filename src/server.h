@@ -80,6 +80,7 @@ struct nostrc_relay {
   sub *all_subs;
   pthread_mutex_t conns_mu;
   conn *all_conns;
+  volatile int paused_count; /* conns with read_paused set */
   volatile uint64_t appends;
 };
 

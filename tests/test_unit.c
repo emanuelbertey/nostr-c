@@ -29,6 +29,13 @@ static char *read_file(const char *path,size_t *len){
 }
 
 static int sink_count=0;
+static uint8_t sink_ids[16][32];
+static void recording_sink(void *ctx,const uint8_t id[32],
+                           const char *raw,size_t rawlen,int32_t pin){
+  (void)ctx;(void)raw;(void)rawlen;(void)pin;
+  if(sink_count<16) memcpy(sink_ids[sink_count],id,32);
+  sink_count++;
+}
 static void counting_sink(void *ctx,const uint8_t id[32],
                           const char *raw,size_t rawlen,int32_t pin){
   (void)ctx;(void)id;(void)raw;(void)rawlen;(void)pin;
@@ -128,6 +135,47 @@ int main(void){
   free(reply);
   neg_close(ns); neg_close(ns2);
   filter_free(&f); yyjson_doc_free(fdoc);
+
+  /* RAM index order: 300 events inserted out of order
+   * (created_at is a permutation), REQ by kind and by
+   * author+kind must come back newest-first, before and
+   * after reopening the store (open-time sort). The tail
+   * merge path runs too: 300 > tail cap. */
+  for(int i=0;i<300;i++){
+    event e2=ev;
+    memset(e2.id,0,32);
+    e2.id[0]=(uint8_t)i; e2.id[1]=(uint8_t)(i>>8);
+    e2.kind=1; e2.expiration=-1;
+    e2.created=1000+(i*37)%300;
+    char idhex[65],pubhex[65],rawbuf[512];
+    hex_encode(e2.id,32,idhex); hex_encode(e2.pub,32,pubhex);
+    int rl=snprintf(rawbuf,sizeof rawbuf,
+      "{\"id\":\"%s\",\"pubkey\":\"%s\",\"created_at\":%lld,"
+      "\"kind\":1,\"tags\":[],\"content\":\"x\",\"sig\":\"%0128d\"}",
+      idhex,pubhex,(long long)e2.created,0);
+    CHECK(store_insert(s,&e2,rawbuf,rl)==INS_INSERTED);
+  }
+  for(int round=0;round<2;round++){
+    if(round==1){ store_close(s); s=store_open(dir); CHECK(s!=NULL); }
+    const char *queries[2]={
+      "{\"kinds\":[1],\"limit\":5}",
+      "{\"kinds\":[1],\"until\":1100,\"limit\":3}"};
+    const int want_n[2]={5,3};
+    const int want_top[2]={299,100};
+    for(int q=0;q<2;q++){
+      fdoc=yyjson_read(queries[q],strlen(queries[q]),0);
+      CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
+      sink_count=0;
+      query_run(s,&f,1,recording_sink,NULL);
+      CHECK(sink_count==want_n[q]);
+      for(int k=0;k<want_n[q];k++){
+        int d=want_top[q]-k;          /* created offset */
+        int i=(d*73)%300;             /* inverse of *37 mod 300 */
+        CHECK(sink_ids[k][0]==(uint8_t)i&&sink_ids[k][1]==(uint8_t)(i>>8));
+      }
+      filter_free(&f); yyjson_doc_free(fdoc);
+    }
+  }
 
   event_free(&ev);
   yyjson_doc_free(doc);

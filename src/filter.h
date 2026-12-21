@@ -28,5 +28,6 @@ int filter_match(const filter *f,const meta *m,int64_t now);
 /* skip bits: field already guaranteed by the driving index */
 #define FILTER_SKIP_IDS 1
 #define FILTER_SKIP_AUTHORS 2
+#define FILTER_SKIP_KINDS 4
 int filter_match_skip(const filter *f,const meta *m,int64_t now,int skip);
 #endif

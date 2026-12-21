@@ -63,6 +63,10 @@ char *store_get_raw(store *s,const uint8_t id[32],size_t *len);
  * it. Caller holds the read lock. NULL when absent. */
 const char *store_get_raw_borrow(store *s,const uint8_t id[32],
                                  size_t *len,int32_t *pin);
+/* Same borrow by meta index: REQ cursors already hold the
+ * index, so no id hash lookup per result. */
+const char *store_get_raw_borrow_idx(store *s,int32_t idx,
+                                     size_t *len,int32_t *pin);
 void store_raw_release(store *s,const char *raw,int32_t pin);
 
 /* Prebuilt counters (exact unless expired events exist). */
@@ -74,32 +78,30 @@ long store_counter_tag(store *s,char name,const char *value);
 long store_counter_kind_tag(store *s,int kind,char name,const char *value);
 int store_has_expired(store *s,int64_t now);
 
-/* RAM index vectors of meta indices (tag / kind / author),
- * maintained on insert and rebuilt at open. Caller holds the
- * read lock. Deleted metas stay in the vectors; check
- * meta.deleted. Returns NULL with *count=0 when absent.
- * Negentropy builds its set from these instead of a LevelDB
- * iterator: a cold iterator seek over many SST files (worse
- * while compaction runs) cost tens of ms for a tiny set. */
+/* RAM index vectors of meta indices (all / tag / kind /
+ * author / author+kind), maintained on insert and rebuilt
+ * at open. Each vector is two newest-first runs (by
+ * created_at desc, id asc, the old LevelDB index order):
+ * a main run [0,sorted_n) and a small sorted tail
+ * [sorted_n,n) merged into the main run when it grows.
+ * REQ walks these directly; LevelDB is touched only on a
+ * raw-cache miss. Caller holds the read lock. Deleted
+ * metas stay in the vectors; check meta.deleted. */
+typedef struct {
+  const int32_t *v;
+  size_t sorted_n; /* main run length */
+  size_t n;        /* main + tail length */
+} ramvec;
+int store_ramvec_all(store *s,ramvec *out);
+int store_ramvec_tag(store *s,char name,const char *value,ramvec *out);
+int store_ramvec_kind(store *s,int kind,ramvec *out);
+int store_ramvec_author(store *s,const uint8_t pub[32],ramvec *out);
+int store_ramvec_author_kind(store *s,const uint8_t pub[32],int kind,
+                             ramvec *out);
+/* Flat view for negentropy set building (order irrelevant). */
 const int32_t *store_index_tag(store *s,char name,const char *value,
                                size_t *count);
 const int32_t *store_index_kind(store *s,int kind,size_t *count);
 const int32_t *store_index_author(store *s,const uint8_t pub[32],
                                   size_t *count);
-
-/* Ordered index streams for query.c. A stream walks one
- * LevelDB index range newest-first. */
-typedef struct stream stream;
-/* until: seek straight to that timestamp (0 = newest);
- * without it a time_window query walks every newer entry
- * in the index just to skip it. */
-stream *store_stream_created(store *s,int64_t until);
-stream *store_stream_kind(store *s,int kind,int64_t until);
-stream *store_stream_author(store *s,const uint8_t pub[32],int64_t until);
-stream *store_stream_tag(store *s,char name,const char *value,int64_t until);
-/* Advance; returns 1 and sets id/created, and raw when the
- * index is covering (created index), else raw=NULL. */
-int stream_next(stream *st,uint8_t id[32],int64_t *created,
-                const char **raw,size_t *rawlen);
-void stream_close(stream *st);
 #endif

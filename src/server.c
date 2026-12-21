@@ -201,6 +201,10 @@ static const char *header_value(const char *headers,const char *name,
 static void conn_read_close(conn *c){
   if(c->read_closed) return;
   c->read_closed=1;
+  if(c->read_paused){
+    c->read_paused=0;
+    __sync_fetch_and_sub(&c->relay->paused_count,1);
+  }
   c->dead=1;
   if(c->loop) net_del(c->loop,c->fd);
   shutdown(c->fd,SHUT_RDWR);
@@ -284,6 +288,7 @@ static int conn_process_ws(conn *c){
      * queue grows past the cap; net loop resumes it. */
     if(c->queued>8192&&!c->read_paused){
       c->read_paused=1;
+      __sync_fetch_and_add(&c->relay->paused_count,1);
       net_mod(c->loop,c->fd,c,0,1);
       return 0;
     }
@@ -375,16 +380,24 @@ static void *net_thread(void *arg){
         conn_read_close(c);
     }
     flush_dirty(r,loop,a->idx);
-    /* resume backpressured conns whose queue drained */
-    pthread_mutex_lock(&r->conns_mu);
-    for(conn *c=r->all_conns;c;c=c->next_all){
-      if(c->loop==loop&&c->read_paused&&!c->read_closed&&
-         c->queued<1024){
-        c->read_paused=0;
-        net_mod(loop,c->fd,c,1,c->out.len>0);
+    /* Resume backpressured conns whose queue drained.
+     * Scan only when some conn is actually paused: the
+     * unconditional scan walked every connection on every
+     * epoll wakeup, O(conns) per wakeup, which taxed
+     * connection setup (idle: thousands of conns, a wakeup
+     * per handshake/EOSE). */
+    if(r->paused_count>0){
+      pthread_mutex_lock(&r->conns_mu);
+      for(conn *c=r->all_conns;c;c=c->next_all){
+        if(c->loop==loop&&c->read_paused&&!c->read_closed&&
+           c->queued<1024){
+          c->read_paused=0;
+          __sync_fetch_and_sub(&r->paused_count,1);
+          net_mod(loop,c->fd,c,1,c->out.len>0);
+        }
       }
+      pthread_mutex_unlock(&r->conns_mu);
     }
-    pthread_mutex_unlock(&r->conns_mu);
   }
   return NULL;
 }

@@ -1,6 +1,9 @@
-/* REQ execution: merge ordered index streams newest-first,
- * stop at the filter limit. No full scans when an index can
- * drive the query. */
+/* REQ execution: merge RAM index vectors newest-first,
+ * stop at the filter limit. The driving index is the
+ * smallest candidate set among tag / author / author+kind
+ * / kind / all; LevelDB is touched only on a raw-cache
+ * miss. No iterator, no seek, no id hash lookup per
+ * result: cursors hold meta indices directly. */
 #include "query.h"
 #include "hex.h"
 #include <stdlib.h>
@@ -15,18 +18,6 @@ typedef struct {
 } result;
 
 typedef struct { result *r; size_t n, cap; } results;
-static void results_push(results *rs,const uint8_t id[32],int64_t created,
-                         const char *raw,size_t rawlen){
-  if(rs->n==rs->cap){
-    rs->cap=rs->cap?rs->cap*2:128;
-    rs->r=realloc(rs->r,rs->cap*sizeof(result));
-  }
-  result *r=&rs->r[rs->n++];
-  memcpy(r->id,id,32); r->created=created;
-  r->raw=malloc(rawlen+1); memcpy(r->raw,raw,rawlen); r->raw[rawlen]=0;
-  r->rawlen=rawlen;
-}
-
 static void results_push_owned(results *rs,const uint8_t id[32],
                                int64_t created,char *raw,size_t rawlen){
   if(rs->n==rs->cap){
@@ -56,22 +47,82 @@ static int idset_add(idset *s,const uint8_t id[32]){
 }
 static void idset_free(idset *s){free(s->slots);free(s->used);}
 
+/* Cursor over one RAM index vector: two newest-first
+ * runs (main + tail) merged by head comparison. */
 typedef struct {
-  stream *st;
-  uint8_t id[32];
-  int64_t created;
-  const char *raw;
-  size_t rawlen;
-  int live;
+  const meta *metas;
+  ramvec rv;
+  size_t pos_main, pos_tail;
+  int32_t head; /* meta index, -1 when exhausted */
+  int head_from_tail;
 } cursor;
 
+static int idx_newer(const meta *metas,int32_t a,int32_t b){
+  const meta *ma=&metas[a],*mb=&metas[b];
+  if(ma->created!=mb->created) return ma->created>mb->created;
+  return memcmp(ma->id,mb->id,32)<0;
+}
+static void cursor_refresh(cursor *c){
+  int has_main=c->pos_main<c->rv.sorted_n;
+  int has_tail=c->pos_tail<c->rv.n;
+  if(!has_main&&!has_tail){ c->head=-1; return; }
+  if(has_main&&has_tail){
+    int32_t a=c->rv.v[c->pos_main],b=c->rv.v[c->pos_tail];
+    c->head_from_tail=idx_newer(c->metas,b,a);
+    c->head=c->head_from_tail?b:a;
+  } else if(has_main){
+    c->head_from_tail=0; c->head=c->rv.v[c->pos_main];
+  } else {
+    c->head_from_tail=1; c->head=c->rv.v[c->pos_tail];
+  }
+}
+/* First position in [lo,hi) with created <= until. */
+static size_t run_seek_until(const meta *metas,size_t lo,size_t hi,
+                             const int32_t *v,int64_t until){
+  while(lo<hi){
+    size_t mid=lo+(hi-lo)/2;
+    if(metas[v[mid]].created>until) lo=mid+1;
+    else hi=mid;
+  }
+  return lo;
+}
+static void cursor_init(cursor *c,const meta *metas,ramvec rv,
+                        int64_t until){
+  c->metas=metas;
+  c->rv=rv;
+  c->pos_main=0;
+  c->pos_tail=rv.sorted_n;
+  if(until>0){
+    c->pos_main=run_seek_until(metas,0,rv.sorted_n,rv.v,until);
+    c->pos_tail=run_seek_until(metas,rv.sorted_n,rv.n,rv.v,until);
+  }
+  cursor_refresh(c);
+}
 static void cursor_advance(cursor *c){
-  c->live=stream_next(c->st,c->id,&c->created,&c->raw,&c->rawlen);
+  if(c->head_from_tail) c->pos_tail++;
+  else c->pos_main++;
+  cursor_refresh(c);
 }
 
 static int all_full_hex(char **list,int n){
   for(int i=0;i<n;i++) if(strlen(list[i])!=64) return 0;
   return n>0;
+}
+
+/* Candidate driving set: vectors + what they guarantee. */
+typedef struct {
+  ramvec *vecs; int n, cap;
+  size_t total;
+  int skip;
+  int dup_possible; /* tag values can share an event */
+} candset;
+static void cand_push(candset *cs,ramvec rv){
+  if(cs->n==cs->cap){
+    cs->cap=cs->cap?cs->cap*2:8;
+    cs->vecs=realloc(cs->vecs,cs->cap*sizeof(ramvec));
+  }
+  cs->vecs[cs->n++]=rv;
+  cs->total+=rv.n;
 }
 
 /* One filter, read lock held. */
@@ -81,6 +132,8 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
   if(limit==0) return;
   (void)out;
   int emitted=0;
+  size_t nmeta;
+  const meta *metas=store_metas(s,&nmeta);
   if(f->nids&&all_full_hex(f->ids,f->nids)){
     for(int i=0;i<f->nids&&emitted<limit;i++){
       uint8_t id[32];
@@ -88,7 +141,8 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
       const meta *m=store_meta_by_id(s,id);
       if(!m||!filter_match_skip(f,m,now,FILTER_SKIP_IDS)) continue;
       size_t rawlen; int32_t pin;
-      const char *raw=store_get_raw_borrow(s,id,&rawlen,&pin);
+      const char *raw=store_get_raw_borrow_idx(
+          s,(int32_t)(m-metas),&rawlen,&pin);
       if(raw){
         if(sink) sink(sink_ctx,id,raw,rawlen,pin);
         else {
@@ -101,80 +155,121 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
     }
     return;
   }
-  /* Choose driving streams. */
-  cursor *cursors=NULL; int nc=0; int skip=0;
+  /* Build candidate driving sets, keep the smallest. */
+  candset best={0};
+  int have_best=0;
+  candset sets[4]; int nsets=0;
   if(f->ntags>0){
+    candset *cs=&sets[nsets]; memset(cs,0,sizeof(*cs));
+    cs->dup_possible=1;
     const filter_tag *t=&f->tags[0];
-    cursors=calloc(t->nvals?t->nvals:1,sizeof(cursor));
-    for(int i=0;i<t->nvals;i++)
-      cursors[nc++].st=store_stream_tag(s,t->name,t->vals[i],f->until);
-  } else if(f->nauthors&&all_full_hex(f->authors,f->nauthors)){
-    skip=FILTER_SKIP_AUTHORS;
-    cursors=calloc(f->nauthors,sizeof(cursor));
-    for(int i=0;i<f->nauthors;i++){
-      uint8_t pub[32]; hex_decode(f->authors[i],64,pub,32);
-      cursors[nc++].st=store_stream_author(s,pub,f->until);
+    for(int i=0;i<t->nvals;i++){
+      int dup=0;
+      for(int j=0;j<i;j++) if(!strcmp(t->vals[j],t->vals[i])) dup=1;
+      if(dup) continue;
+      ramvec rv;
+      if(store_ramvec_tag(s,t->name,t->vals[i],&rv)) cand_push(cs,rv);
     }
-  } else if(f->nkinds){
-    cursors=calloc(f->nkinds,sizeof(cursor));
-    for(int i=0;i<f->nkinds;i++)
-      cursors[nc++].st=store_stream_kind(s,f->kinds[i],f->until);
-  } else {
-    cursors=calloc(1,sizeof(cursor));
-    cursors[nc++].st=store_stream_created(s,f->until);
+    nsets++;
   }
-  for(int i=0;i<nc;i++) cursor_advance(&cursors[i]);
-  /* Dedupe set sized to the page, not a fixed 2 MB calloc
-   * with hash slots scattered over it per query. */
-  size_t seen_cap=1024;
-  while(seen_cap<(size_t)limit*4) seen_cap*=2;
-  idset seen; idset_init(&seen,seen_cap);
-  while(emitted<limit){
-    /* pick newest head; tie: smallest id */
-    int best=-1;
-    for(int i=0;i<nc;i++){
-      if(!cursors[i].live) continue;
-      if(f->since&&cursors[i].created<f->since){
-        cursors[i].live=0; continue;
+  if(f->nauthors&&all_full_hex(f->authors,f->nauthors)){
+    candset *cs=&sets[nsets]; memset(cs,0,sizeof(*cs));
+    cs->skip=FILTER_SKIP_AUTHORS|(f->nkinds?FILTER_SKIP_KINDS:0);
+    for(int i=0;i<f->nauthors;i++){
+      int dup=0;
+      for(int j=0;j<i;j++) if(!strcmp(f->authors[j],f->authors[i])) dup=1;
+      if(dup) continue;
+      uint8_t pub[32]; hex_decode(f->authors[i],64,pub,32);
+      if(f->nkinds){
+        for(int k=0;k<f->nkinds;k++){
+          int kdup=0;
+          for(int j=0;j<k;j++) if(f->kinds[j]==f->kinds[k]) kdup=1;
+          if(kdup) continue;
+          ramvec rv;
+          if(store_ramvec_author_kind(s,pub,f->kinds[k],&rv))
+            cand_push(cs,rv);
+        }
+      } else {
+        ramvec rv;
+        if(store_ramvec_author(s,pub,&rv)) cand_push(cs,rv);
       }
-      if(best<0||cursors[i].created>cursors[best].created||
-         (cursors[i].created==cursors[best].created&&
-          memcmp(cursors[i].id,cursors[best].id,32)<0))
-        best=i;
     }
-    if(best<0) break;
-    cursor *c=&cursors[best];
-    uint8_t id[32]; memcpy(id,c->id,32);
-    int64_t created=c->created;
-    if(f->until&&created>f->until){ cursor_advance(c); continue; }
-    if(!idset_add(&seen,id)){ cursor_advance(c); continue; }
-    const meta *m=store_meta_by_id(s,id);
-    if(!m||!filter_match_skip(f,m,now,skip)){ cursor_advance(c); continue; }
+    nsets++;
+  }
+  if(f->nkinds){
+    candset *cs=&sets[nsets]; memset(cs,0,sizeof(*cs));
+    cs->skip=FILTER_SKIP_KINDS;
+    for(int i=0;i<f->nkinds;i++){
+      int dup=0;
+      for(int j=0;j<i;j++) if(f->kinds[j]==f->kinds[i]) dup=1;
+      if(dup) continue;
+      ramvec rv;
+      if(store_ramvec_kind(s,f->kinds[i],&rv)) cand_push(cs,rv);
+    }
+    nsets++;
+  }
+  {
+    candset *cs=&sets[nsets]; memset(cs,0,sizeof(*cs));
+    ramvec rv;
+    store_ramvec_all(s,&rv);
+    cand_push(cs,rv);
+    nsets++;
+  }
+  for(int i=0;i<nsets;i++){
+    if(!have_best||sets[i].total<best.total){
+      free(best.vecs);
+      best=sets[i];
+      have_best=1;
+    } else free(sets[i].vecs);
+  }
+  int nc=best.n;
+  cursor *cursors=calloc(nc?nc:1,sizeof(cursor));
+  for(int i=0;i<nc;i++) cursor_init(&cursors[i],metas,best.vecs[i],f->until);
+  /* Dedupe only when the driving set can repeat an event
+   * (tag values); kind/author/author+kind/all partition
+   * the events, and duplicate filter keys were dropped
+   * above. The set is sized to the page. */
+  idset seen; int use_seen=best.dup_possible&&nc>1;
+  if(use_seen){
+    size_t seen_cap=1024;
+    while(seen_cap<(size_t)limit*4) seen_cap*=2;
+    idset_init(&seen,seen_cap);
+  }
+  int32_t last_idx=-1;
+  while(emitted<limit){
+    int bestc=-1;
+    for(int i=0;i<nc;i++){
+      if(cursors[i].head<0) continue;
+      if(f->since&&metas[cursors[i].head].created<f->since){
+        cursors[i].head=-1; continue;
+      }
+      if(bestc<0||idx_newer(metas,cursors[i].head,cursors[bestc].head))
+        bestc=i;
+    }
+    if(bestc<0) break;
+    cursor *c=&cursors[bestc];
+    int32_t idx=c->head;
+    const meta *m=&metas[idx];
+    cursor_advance(c);
+    if(idx==last_idx) continue;
+    if(use_seen&&!idset_add(&seen,m->id)) continue;
+    if(!filter_match_skip(f,m,now,best.skip)) continue;
+    size_t rawlen; int32_t pin;
+    const char *raw=store_get_raw_borrow_idx(s,idx,&rawlen,&pin);
+    if(!raw) continue;
+    last_idx=idx;
     if(sink){
-      /* Borrow pinned raw (cache hit = zero copies) so the
-       * sink can batch iovecs and writev them; iterator
-       * bytes would die on cursor_advance. */
-      size_t rawlen; int32_t pin;
-      const char *raw=store_get_raw_borrow(s,id,&rawlen,&pin);
-      cursor_advance(c);
-      if(!raw) continue;
-      sink(sink_ctx,id,raw,rawlen,pin);
-    } else if(c->raw){
-      results_push(out,id,created,c->raw,c->rawlen);
-      cursor_advance(c);
+      sink(sink_ctx,m->id,raw,rawlen,pin);
     } else {
-      size_t rawlen;
-      char *raw=store_get_raw(s,id,&rawlen);
-      cursor_advance(c);
-      if(!raw) continue;
-      results_push(out,id,created,raw,rawlen);
-      free(raw);
+      char *copy=malloc(rawlen); memcpy(copy,raw,rawlen);
+      store_raw_release(s,raw,pin);
+      results_push_owned(out,m->id,m->created,copy,rawlen);
     }
     emitted++;
   }
-  idset_free(&seen);
-  for(int i=0;i<nc;i++) stream_close(cursors[i].st);
+  if(use_seen) idset_free(&seen);
   free(cursors);
+  free(best.vecs);
 }
 
 static int result_cmp(const void *a,const void *b){

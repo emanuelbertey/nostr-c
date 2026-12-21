@@ -98,7 +98,7 @@ int filter_match_skip(const filter *f,const meta *m,int64_t now,int skip){
   /* Cheapest discriminators first: kind, time, tags, then
    * hex prefix checks. Fanout tests this against every
    * subscription for every event. */
-  if(f->nkinds){
+  if(!(skip&FILTER_SKIP_KINDS)&&f->nkinds){
     int ok=0;
     for(int i=0;i<f->nkinds;i++) if(f->kinds[i]==m->kind){ok=1;break;}
     if(!ok) return 0;

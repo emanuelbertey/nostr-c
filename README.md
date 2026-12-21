@@ -79,12 +79,16 @@ build loudly until implemented and tested there.
 ## Storage notes
 
 Raw event JSON is stored once, in a covering created-at
-index. Metadata, counters and tag/kind/author index
-vectors live in RAM, maintained on insert and rebuilt at
-open. A bounded 128 MB RAM raw cache serves hot REQ
-answers; REQ replies go out with batched `writev` over
-pinned cache entries, with no user-space copies on a
-cache hit.
+index. Metadata, counters and index vectors (all, tag,
+kind, author, author+kind) live in RAM, maintained on
+insert and rebuilt at open. Each vector is two
+newest-first runs (a main run plus a small sorted tail
+merged into it), and REQ merges the smallest candidate
+index directly from RAM; LevelDB is touched only on a
+raw-cache miss. A bounded 128 MB RAM raw cache serves
+hot REQ answers; REQ replies go out with batched
+`writev` over pinned cache entries, with no user-space
+copies on a cache hit.
 
 ## Benchmark
 
