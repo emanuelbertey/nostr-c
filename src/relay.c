@@ -15,28 +15,37 @@
 #include <time.h>
 
 /* Subscription index: bucket by first tag value, author,
- * kind, or generic, so fanout only tests candidate subs. */
+ * kind, or generic, so fanout only tests candidate subs.
+ * Each node is one (filter, key) pair and carries the full
+ * key hash plus the filter field the key already proves,
+ * so bucket collisions are skipped by one integer compare
+ * instead of a full filter_match. That mattered: a filter
+ * with 200 authors made every collision candidate scan all
+ * 200 hex strings, ~676 us of fanout per event at 1000
+ * subscriptions, which backed the write queue up for
+ * seconds. */
 typedef struct sub_node {
   sub *s;
+  int fidx;        /* filter that registered this key */
+  int skip;        /* FILTER_SKIP_* the key guarantees */
+  uint64_t keyhash;
   struct sub_node *next;
 } sub_node;
 #define SUB_BUCKETS 8192
 static sub_node *sub_buckets[SUB_BUCKETS];
 static uint64_t fanout_stamp=0;
-static unsigned bucket_hash(const char *key,size_t len){
+static uint64_t key_hash(const char *key,size_t len){
   uint64_t h=1469598103934665603ULL;
   for(size_t i=0;i<len;i++){h^=(uint8_t)key[i];h*=1099511628211ULL;}
-  return h&(SUB_BUCKETS-1);
+  return h;
 }
-static void sub_index_add(const char *key,size_t len,sub *s){
-  unsigned b=bucket_hash(key,len);
+static void sub_index_add(const char *key,size_t len,sub *s,
+                          int fidx,int skip){
+  uint64_t h=key_hash(key,len);
   sub_node *node=malloc(sizeof(sub_node));
-  node->s=s;
-  /* store key hash in node via separate array is overkill:
-   * buckets are keyed by hash only, collisions just add
-   * candidates that filter_match then rejects. */
-  node->next=sub_buckets[b];
-  sub_buckets[b]=node;
+  node->s=s; node->fidx=fidx; node->skip=skip; node->keyhash=h;
+  node->next=sub_buckets[h&(SUB_BUCKETS-1)];
+  sub_buckets[h&(SUB_BUCKETS-1)]=node;
 }
 static void sub_index_register(sub *s){
   for(int i=0;i<s->nfilters;i++){
@@ -46,24 +55,29 @@ static void sub_index_register(sub *s){
         buf key; buf_init(&key);
         buf_addc(&key,'t'); buf_addc(&key,f->tags[0].name);
         buf_adds(&key,f->tags[0].vals[v]);
-        sub_index_add(key.p,key.len,s);
+        sub_index_add(key.p,key.len,s,i,0);
         buf_free(&key);
       }
     } else if(f->nauthors){
       for(int a=0;a<f->nauthors;a++){
+        if(strlen(f->authors[a])!=64){
+          /* author prefix: no exact key to index by */
+          sub_index_add("g",1,s,i,0);
+          continue;
+        }
         buf key; buf_init(&key);
         buf_addc(&key,'a'); buf_adds(&key,f->authors[a]);
-        sub_index_add(key.p,key.len,s);
+        sub_index_add(key.p,key.len,s,i,FILTER_SKIP_AUTHORS);
         buf_free(&key);
       }
     } else if(f->nkinds){
       for(int k=0;k<f->nkinds;k++){
         char key[16];
         int n=snprintf(key,sizeof key,"k%d",f->kinds[k]);
-        sub_index_add(key,n,s);
+        sub_index_add(key,n,s,i,FILTER_SKIP_KINDS);
       }
     } else {
-      sub_index_add("g",1,s);
+      sub_index_add("g",1,s,i,0);
     }
   }
 }
@@ -189,15 +203,14 @@ void relay_fanout(nostrc_relay *r,const event *ev,
   typedef struct { conn *c; char *prefix; size_t plen; } hit;
   hit *hits=NULL; size_t nhits=0,caphits=0;
   for(int ki=0;ki<nkeys;ki++){
-    unsigned b=bucket_hash(keys[ki],klens[ki]);
-    for(sub_node *node=sub_buckets[b];node;node=node->next){
+    uint64_t h=key_hash(keys[ki],klens[ki]);
+    for(sub_node *node=sub_buckets[h&(SUB_BUCKETS-1)];node;node=node->next){
+      if(node->keyhash!=h) continue; /* bucket collision */
       sub *s=node->s;
       if(s->removed||s->owner->dead||s->stamp==stamp) continue;
-      s->stamp=stamp;
-      int match=0;
-      for(int i=0;i<s->nfilters&&!match;i++)
-        match=filter_match(&s->filters[i],&m,now);
-      if(!match) continue;
+      if(!filter_match_skip(&s->filters[node->fidx],&m,now,node->skip))
+        continue;
+      s->stamp=stamp; /* delivered: other filters need not run */
       buf prefix; buf_init(&prefix);
       buf_adds(&prefix,"[\"EVENT\",\"");
       buf_json_escape(&prefix,s->id);

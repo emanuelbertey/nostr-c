@@ -45,6 +45,7 @@ struct conn {
   int read_closed;
   int close_after_flush;
   int read_paused;
+  int net_want_read, net_want_write; /* last net_mod state */
   buf in;
   ws_parser parser;
   /* lifecycle: net ref + one ref per queued job/dirty mark */

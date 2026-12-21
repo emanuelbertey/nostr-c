@@ -55,6 +55,14 @@ void conn_mark_dirty(conn *c){
    * per fanout delivery was an eventfd write per message. */
   if(added&&c->loop) net_wake(c->loop);
 }
+/* net_mod only on state change: flush_dirty used to pay
+ * an epoll_ctl per connection per flush round (~21k/s in
+ * fanout) even when nothing changed. Net thread only. */
+static void conn_net_mod(conn *c,int want_read,int want_write){
+  if(c->net_want_read==want_read&&c->net_want_write==want_write) return;
+  c->net_want_read=want_read; c->net_want_write=want_write;
+  net_mod(c->loop,c->fd,c,want_read,want_write);
+}
 void conn_append_frame(conn *c,int opcode,const char *data,size_t len){
   unsigned char hdr[10];
   int hlen=2;
@@ -289,7 +297,7 @@ static int conn_process_ws(conn *c){
     if(c->queued>8192&&!c->read_paused){
       c->read_paused=1;
       __sync_fetch_and_add(&c->relay->paused_count,1);
-      net_mod(c->loop,c->fd,c,0,1);
+      conn_net_mod(c,0,1);
       return 0;
     }
   }
@@ -328,10 +336,10 @@ static void flush_dirty(nostrc_relay *r,net_loop *loop,int idx){
     if(!c->read_closed){
       conn_flush(c);
       if(c->out.len>0){
-        net_mod(loop,c->fd,c,!c->read_paused,1);
+        conn_net_mod(c,!c->read_paused,1);
         /* EPOLLOUT (level-triggered) retries the flush */
       } else {
-        net_mod(loop,c->fd,c,!c->read_paused,0);
+        conn_net_mod(c,!c->read_paused,0);
         if(c->close_after_flush) conn_read_close(c);
       }
     }
@@ -351,6 +359,7 @@ static void accept_all(nostrc_relay *r,net_loop *loop,int listen_fd,int idx){
     setsockopt(fd,SOL_SOCKET,SO_SNDBUF,(const char*)&sndbuf,sizeof sndbuf);
     conn *c=calloc(1,sizeof(conn));
     c->fd=fd; c->relay=r; c->loop=loop; c->net_idx=idx; c->refs=1;
+    c->net_want_read=1; c->net_want_write=0;
     pthread_mutex_init(&c->write_mu,NULL);
     buf_init(&c->out); buf_init(&c->in); buf_init(&c->parser.frag);
     pthread_mutex_lock(&r->conns_mu);
@@ -393,7 +402,7 @@ static void *net_thread(void *arg){
            c->queued<1024){
           c->read_paused=0;
           __sync_fetch_and_sub(&r->paused_count,1);
-          net_mod(loop,c->fd,c,1,c->out.len>0);
+          conn_net_mod(c,1,c->out.len>0);
         }
       }
       pthread_mutex_unlock(&r->conns_mu);
