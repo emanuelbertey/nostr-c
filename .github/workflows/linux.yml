@@ -26,6 +26,7 @@ jobs:
 
       - name: Show library dependencies
         run: |
+          strip build/libnostrc.so
           ls -l build/libnostrc.so build/nostrc
           ldd build/libnostrc.so
 

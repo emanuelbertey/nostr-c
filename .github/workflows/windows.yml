@@ -40,6 +40,7 @@ jobs:
 
       - name: Show library dependencies
         run: |
+          strip build/libnostrc.dll build/nostrc.exe
           ls -l build/libnostrc.dll build/nostrc.exe
           objdump -p build/libnostrc.dll | grep "DLL Name"
 
