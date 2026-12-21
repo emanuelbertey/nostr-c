@@ -8,17 +8,22 @@
 #include "buf.h"
 #include "ws.h"
 #include "../include/nostrc.h"
+#include "compat.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
-#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#endif
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
+#endif
+#include <time.h>
 
 static const char *nip11_json=
   "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
@@ -68,9 +73,9 @@ void conn_flush(conn *c){
   pthread_mutex_lock(&c->write_mu);
   size_t sent=0;
   while(sent<c->out.len){
-    ssize_t n=send(c->fd,c->out.p+sent,c->out.len-sent,MSG_DONTWAIT);
+    ssize_t n=send(c->fd,c->out.p+sent,(int)(c->out.len-sent),MSG_DONTWAIT);
     if(n<0){
-      if(errno==EAGAIN||errno==EWOULDBLOCK) break;
+      if(sock_would_block()) break;
       c->dead=1; break;
     }
     if(n==0) break;
@@ -86,9 +91,9 @@ void conn_flush(conn *c){
 static size_t drain_out_locked(conn *c){
   size_t sent=0;
   while(sent<c->out.len){
-    ssize_t n=send(c->fd,c->out.p+sent,c->out.len-sent,MSG_DONTWAIT);
+    ssize_t n=send(c->fd,c->out.p+sent,(int)(c->out.len-sent),MSG_DONTWAIT);
     if(n<0){
-      if(errno==EAGAIN||errno==EWOULDBLOCK) break;
+      if(sock_would_block()) break;
       c->dead=1; break;
     }
     if(n==0) break;
@@ -116,13 +121,10 @@ int conn_writev(conn *c,struct iovec *iov,int niov){
   int idx=0;
   while(idx<niov){
     if(iov[idx].iov_len==0){ idx++; continue; }
-    struct msghdr msg={0};
-    msg.msg_iov=iov+idx;
-    msg.msg_iovlen=niov-idx;
-    ssize_t n=sendmsg(c->fd,&msg,MSG_DONTWAIT|MSG_NOSIGNAL);
+    ssize_t n=sock_sendv(c->fd,iov+idx,niov-idx);
     if(n<0){
-      if(errno==EINTR) continue;
-      if(errno==EAGAIN||errno==EWOULDBLOCK){
+      if(sock_interrupted()) continue;
+      if(sock_would_block()){
         for(int i=idx;i<niov;i++)
           buf_add(&c->out,iov[i].iov_base,iov[i].iov_len);
         if(c->out.len>8*1024*1024) c->dead=1;
@@ -215,7 +217,7 @@ static void conn_cleanup(conn *c){
   buf_free(&c->out);
   buf_free(&c->in);
   buf_free(&c->parser.frag);
-  close(c->fd);
+  sock_close(c->fd);
   pthread_mutex_destroy(&c->write_mu);
   free(c);
 }
@@ -291,10 +293,10 @@ static void conn_readable(conn *c){
   char chunk[65536];
   size_t budget=1<<20;
   while(budget){
-    ssize_t n=recv(c->fd,chunk,sizeof chunk,0);
+    ssize_t n=recv(c->fd,chunk,(int)sizeof chunk,0);
     if(n<0){
-      if(errno==EINTR) continue;
-      if(errno==EAGAIN||errno==EWOULDBLOCK) return;
+      if(sock_interrupted()) continue;
+      if(sock_would_block()) return;
       conn_read_close(c); return;
     }
     if(n==0){ conn_read_close(c); return; }
@@ -333,11 +335,15 @@ static void flush_dirty(nostrc_relay *r,net_loop *loop,int idx){
 }
 static void accept_all(nostrc_relay *r,net_loop *loop,int listen_fd,int idx){
   for(;;){
+#ifdef _WIN32
+    int fd=(int)(uintptr_t)accept((SOCKET)(uintptr_t)listen_fd,NULL,NULL);
+#else
     int fd=accept4(listen_fd,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);
+#endif
     if(fd<0) return;
     net_set_nonblocking(fd);
     int sndbuf=1<<20;
-    setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&sndbuf,sizeof sndbuf);
+    setsockopt(fd,SOL_SOCKET,SO_SNDBUF,(const char*)&sndbuf,sizeof sndbuf);
     conn *c=calloc(1,sizeof(conn));
     c->fd=fd; c->relay=r; c->loop=loop; c->net_idx=idx; c->refs=1;
     pthread_mutex_init(&c->write_mu,NULL);
@@ -384,12 +390,13 @@ static void *net_thread(void *arg){
 }
 
 static int make_listen(int port){
-  int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+  int fd=(int)(uintptr_t)socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
   if(fd<0) return -1;
+  net_set_nonblocking(fd);
   int one=1;
-  setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-#ifdef SO_REUSEPORT
-  setsockopt(fd,SOL_SOCKET,SO_REUSEPORT,&one,sizeof one);
+  setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,(const char*)&one,sizeof one);
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+  setsockopt(fd,SOL_SOCKET,SO_REUSEPORT,(const char*)&one,sizeof one);
 #endif
   struct sockaddr_in addr={0};
   addr.sin_family=AF_INET;
@@ -397,7 +404,7 @@ static int make_listen(int port){
   addr.sin_port=htons(port);
   if(bind(fd,(struct sockaddr*)&addr,sizeof addr)||listen(fd,1024)){
     perror("bind/listen");
-    close(fd);
+    sock_close(fd);
     return -1;
   }
   return fd;
@@ -405,7 +412,9 @@ static int make_listen(int port){
 
 nostrc_relay *nostrc_open_config(const char *data_dir,int port,
                                  const nostrc_threads *threads){
+#ifndef _WIN32
   signal(SIGPIPE,SIG_IGN);
+#endif
   nostrc_relay *r=calloc(1,sizeof(nostrc_relay));
   r->port=port;
   config_defaults(&r->threads);
@@ -486,7 +495,7 @@ void nostrc_stop(nostrc_relay *r){
 void nostrc_close(nostrc_relay *r){
   if(!r) return;
   for(int i=0;i<r->threads.net_threads;i++){
-    if(r->listen_fds[i]>=0) close(r->listen_fds[i]);
+    if(r->listen_fds[i]>=0) sock_close(r->listen_fds[i]);
     net_loop_free(r->loops[i]);
   }
   free(r->loops); free(r->listen_fds); free(r->dirty_heads);

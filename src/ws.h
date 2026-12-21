@@ -1,7 +1,7 @@
 #ifndef WS_H
 #define WS_H
 #include <stddef.h>
-#include <sys/uio.h>
+#include "compat.h"
 /* Compute Sec-WebSocket-Accept value for a client key. */
 void ws_accept_key(const char *key,char *out,size_t outlen);
 /* Read one complete text/binary message (handles masking,

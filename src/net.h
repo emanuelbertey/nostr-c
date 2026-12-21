@@ -2,7 +2,7 @@
 #define NET_H
 /* Platform network layer: one interface, one file per OS.
  *   net_linux.c   epoll   (implemented, measured)
- *   net_windows.c IOCP    (specification only, see file)
+ *   net_windows.c WSAPoll (implemented)
  *   net_macos.c   kqueue  (specification only, see file)
  * No libuv: the contract below is all the relay needs.
  *

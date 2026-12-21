@@ -8,7 +8,7 @@
 #include "pipeline.h"
 #include "ws.h"
 #include <pthread.h>
-#include <sys/uio.h>
+#include "compat.h"
 
 typedef struct sub {
   conn *owner;

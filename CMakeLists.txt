@@ -28,10 +28,9 @@ FetchContent_Declare(yyjson
   URL https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz)
 FetchContent_MakeAvailable(yyjson)
 
-# Platform network backend: epoll (Linux/Android) is
-# implemented; IOCP (Windows) and kqueue (macOS) are
-# specification files only and fail the build loudly
-# until implemented on those platforms.
+# Platform network backend: epoll (Linux/Android),
+# WSAPoll (Windows); kqueue (macOS) is a specification
+# file only and fails the build loudly until implemented.
 if(WIN32)
   set(NET_SRC src/net_windows.c)
 elseif(APPLE)
@@ -45,8 +44,18 @@ add_library(nostrc SHARED
   src/event.c src/store.c src/filter.c src/query.c
   src/count.c src/neg.c src/ws.c src/server.c src/relay.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)
-target_link_libraries(nostrc PRIVATE secp256k1 leveldb yyjson pthread m)
-target_compile_options(nostrc PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(nostrc PRIVATE secp256k1 leveldb yyjson)
+if(WIN32)
+  target_link_libraries(nostrc PRIVATE ws2_32 pthread)
+elseif(ANDROID)
+  # pthread and libm live inside Android libc.
+  target_link_libraries(nostrc PRIVATE m)
+else()
+  target_link_libraries(nostrc PRIVATE pthread m)
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nostrc PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+endif()
 set_target_properties(nostrc PROPERTIES OUTPUT_NAME nostrc)
 
 add_executable(nostrc-bin src/main.c)

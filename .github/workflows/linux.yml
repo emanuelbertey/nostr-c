@@ -1,0 +1,39 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Unit tests
+        run: ./build/test_unit
+
+      - name: WebSocket integration tests
+        run: python3 tests/test_relay.py
+
+      - name: Show library dependencies
+        run: |
+          ls -l build/libnostrc.so build/nostrc
+          ldd build/libnostrc.so
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nostrc-linux-x86_64
+          path: |
+            build/libnostrc.so
+            build/nostrc
+            include/nostrc.h

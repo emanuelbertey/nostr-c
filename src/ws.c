@@ -7,7 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "compat.h"
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 static const char *b64chars=
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -66,7 +69,7 @@ static int send_frame(int fd,int opcode,const void *data,size_t len){
   struct iovec iov[2]={{hdr,hlen},{(void*)data,len}};
   size_t total=hlen+len, sent=0;
   while(sent<total){
-    ssize_t n=writev(fd,iov,2);
+    ssize_t n=sock_sendv(fd,iov,2);
     if(n<=0) return -1;
     sent+=n;
     /* advance iovecs */
@@ -102,7 +105,7 @@ int ws_send_parts(int fd,struct iovec *parts,int nparts){
   size_t total=hlen+len, sent=0;
   int rc=0;
   while(sent<total){
-    ssize_t n=writev(fd,iov,nparts+1);
+    ssize_t n=sock_sendv(fd,iov,nparts+1);
     if(n<=0){ rc=-1; break; }
     sent+=n;
     size_t adv=n;
@@ -137,7 +140,7 @@ static int fill_more(int fd){
     rcap=rcap?rcap*2:65536;
     rbuf=realloc(rbuf,rcap);
   }
-  ssize_t n=read(fd,rbuf+rlen,rcap-rlen);
+  ssize_t n=recv(fd,rbuf+rlen,(int)(rcap-rlen),0);
   if(n<=0) return -1;
   rlen+=n;
   return 0;

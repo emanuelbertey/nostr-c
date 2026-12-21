@@ -1,7 +1,7 @@
 /* nostrc relay binary.
  * Usage: nostrc [port] [data_dir] [options]
  *   --config FILE        relay.toml with thread keys
- *   --net-threads N      epoll/IOCP/kqueue loops
+ *   --net-threads N      epoll/WSAPoll/kqueue loops
  *   --verify-threads N   EVENT parse + signature verify
  *   --write-threads N    group-commit store + fanout
  *   --query-threads N    REQ/COUNT/NEG + JSON assembly

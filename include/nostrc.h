@@ -12,7 +12,7 @@ typedef struct nostrc_relay nostrc_relay;
  * relay.toml keys (net_threads, verify_threads,
  * write_threads, query_threads). */
 typedef struct {
-  int net_threads;    /* epoll/IOCP/kqueue loops */
+  int net_threads;    /* epoll/WSAPoll/kqueue loops */
   int verify_threads; /* EVENT parse + signature verify */
   int write_threads;  /* group-commit store + fanout */
   int query_threads;  /* REQ/COUNT/NEG + JSON assembly */

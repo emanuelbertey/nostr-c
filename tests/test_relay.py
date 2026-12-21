@@ -105,7 +105,7 @@ class WS:
 def main():
     port = 17931
     datadir = tempfile.mkdtemp(prefix='nostrc-it-')
-    proc = subprocess.Popen(['./build/nostrc', str(port), datadir],
+    proc = subprocess.Popen([os.environ.get('NOSTRC_BIN','./build/nostrc'), str(port), datadir],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     checks = 0
     def check(cond, name):

@@ -55,7 +55,8 @@ so extra writers only parallelize fanout/OK work.
 
 - `src/net.h` platform network interface
 - `src/net_linux.c` epoll backend (implemented)
-- `src/net_windows.c` IOCP backend (specification only)
+- `src/net_windows.c` WSAPoll backend (implemented)
+- `src/compat.h` POSIX/Winsock portability layer
 - `src/net_macos.c` kqueue backend (specification only)
 - `src/config.c` thread-count configuration
 - `src/pipeline.h` verify/write/query pipeline contract
@@ -69,10 +70,11 @@ so extra writers only parallelize fanout/OK work.
 - `src/server.c` net loops, connection lifecycle
 - `src/relay.c` dispatch, sequencer, pool workers, fanout
 
-Windows and macOS backends are specification files with
-the same contract; they fail the build loudly until
-implemented and tested on those platforms. Linux is the
-implemented and measured platform.
+Linux/Android (epoll) and Windows (WSAPoll, MinGW) are
+implemented and built in CI with unit and WebSocket
+integration tests. The macOS kqueue backend is a
+specification file with the same contract; it fails the
+build loudly until implemented and tested there.
 
 ## Storage notes
 
@@ -95,11 +97,14 @@ missed deliveries, 184 MB on disk after ingest.
 `libnostrc.so` is about 2.0 MB; most of it is
 libsecp256k1 precomputed tables.
 
-## Pending
+## CI
 
-Android packaging: link LevelDB and libc++ statically
-so `libnostrc.so` carries no deliverable dependencies
-there. Linux currently uses system libc/libstdc++.
+GitHub Actions builds and tests Linux and Windows, and
+cross-builds Android (arm64-v8a, armeabi-v7a, x86_64)
+with the NDK and `ANDROID_STL=c++_static`: LevelDB's C++
+runtime is embedded in `libnostrc.so`, so the library
+does not depend on `libc++_shared.so` on the device.
+Linux currently uses system libc/libstdc++.
 
 ## License
 
