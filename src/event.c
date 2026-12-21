@@ -175,12 +175,17 @@ int event_check_id(yyjson_val *obj,const event *ev){
   uint8_t hash[32]; sha256(b.p,b.len,hash); buf_free(&b);
   return memcmp(hash,ev->id,32)?-1:0;
 }
-int event_verify_sig(const event *ev){
+int schnorr_verify32(const uint8_t pub[32],
+                     const uint8_t msg[32],
+                     const uint8_t sig[64]){
   secp256k1_xonly_pubkey xonly;
-  if(!secp256k1_xonly_pubkey_parse(secp_ctx(),&xonly,ev->pub)) return -1;
-  if(!secp256k1_schnorrsig_verify(secp_ctx(),ev->sig,ev->id,32,&xonly))
+  if(!secp256k1_xonly_pubkey_parse(secp_ctx(),&xonly,pub)) return -1;
+  if(!secp256k1_schnorrsig_verify(secp_ctx(),sig,msg,32,&xonly))
     return -1;
   return 0;
+}
+int event_verify_sig(const event *ev){
+  return schnorr_verify32(ev->pub,ev->id,ev->sig);
 }
 
 int event_verify(yyjson_val *obj,const event *ev){

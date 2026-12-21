@@ -36,7 +36,8 @@ add_library(nostrc SHARED
   src/config.c ${NET_SRC}
   src/event.c src/store.c src/filter.c src/query.c
   src/count.c src/neg.c src/ws.c src/server.c src/relay.c
-  src/auth.c src/privacy.c src/validate.c
+  src/auth.c src/privacy.c src/pow.c src/delegation.c
+  src/search.c src/validate.c
   src/validate2.c src/validate3.c src/validate4.c
   src/validate5.c src/validate6.c src/validate7.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)

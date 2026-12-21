@@ -10,10 +10,20 @@ CreateFileMapping on Windows); there is no database
 engine dependency. The relay binary is `nostrc`.
 
 Implemented NIPs (only these): 1, 2, 3, 4, 5, 7, 8, 9, 10,
-11, 12, 14, 15, 16, 17, 18, 22, 23, 24, 25, 27, 28, 30, 31,
-32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 45, 46, 47, 51, 52,
-53, 54, 55, 56, 57, 58, 59, 62, 64, 65, 66, 67, 68, 69, 70,
-71, 72, 73, 75, 77, 78, 82, 84, 85, 88, 89, 92, 94, 99.
+11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27,
+28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 45, 46,
+47, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 62, 64, 65, 66,
+67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82, 84, 85, 88, 89,
+92, 94, 99.
+
+Proof of work (NIP-13) is off by default; set
+`NOSTRC_MIN_POW` to the minimum leading zero bits required
+in event ids and it is enforced (committed difficulty in
+the `nonce` tag included) and reported as
+`limitation.min_pow_difficulty` in NIP-11. Delegated
+events (NIP-26) are verified on insert, and `search`
+filters (NIP-50) match every term case-insensitively and
+rank by term occurrences.
 
 Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 24133, 23194-23197) are only served to their authenticated
@@ -90,6 +100,9 @@ extra writers only parallelize fanout/OK work.
 - `src/query.c` REQ execution
 - `src/count.c` NIP-45 COUNT
 - `src/neg.c` NIP-77 negentropy
+- `src/pow.c` NIP-13 proof-of-work gate
+- `src/delegation.c` NIP-26 delegation tag checks
+- `src/search.c` NIP-50 search scoring
 - `src/server.c` net loops, connection lifecycle
 - `src/relay.c` dispatch, sequencer, pool workers, fanout
 

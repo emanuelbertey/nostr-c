@@ -43,6 +43,12 @@ int event_verify(yyjson_val *obj, const event *ev);
  * one already stored with a valid signature. */
 int event_check_id(yyjson_val *obj, const event *ev);
 int event_verify_sig(const event *ev);
+/* Schnorr verify of a 64-byte signature over a 32-byte
+ * message hash under an x-only pubkey (NIP-26 tokens).
+ * 0 ok, -1 invalid. */
+int schnorr_verify32(const uint8_t pub[32],
+                     const uint8_t msg[32],
+                     const uint8_t sig[64]);
 const char *event_tag_value(const event *ev, const char *name);
 /* Per-kind tag/content validation (NIP-02 kind 3,
  * NIP-24 kind 0, NIP-62 kind 62, NIP-65 kind 10002,

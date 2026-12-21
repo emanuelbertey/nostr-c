@@ -7,8 +7,11 @@
 #include "server.h"
 #include "buf.h"
 #include "count.h"
+#include "delegation.h"
 #include "hex.h"
+#include "pow.h"
 #include "query.h"
+#include "search.h"
 #include "ws.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -249,6 +252,12 @@ void relay_fanout(nostrc_relay *r,const event *ev,
       }
       if(!filter_match_skip(&s->filters[node->fidx],&m,now,node->skip))
         continue;
+      /* NIP-50: metadata has no content, so the search
+       * terms are checked against the event itself. */
+      if(s->filters[node->fidx].search&&
+         !search_score(s->filters[node->fidx].search,
+                       ev->content?ev->content:""))
+        continue;
       s->stamp=stamp; /* delivered: other filters need not run */
       if(nhits==caphits){
         caphits=caphits?caphits*2:64;
@@ -478,6 +487,15 @@ static void prepare_event(job *j){
   }
   const char *kind_reason=NULL;
   if(event_validate_relay_kinds(&j->ev,&kind_reason)){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
+  } else if(delegation_validate(&j->ev,&kind_reason)){
+    /* NIP-26: a delegation tag that does not verify or
+     * whose conditions do not hold rejects the event. */
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
+  } else if(pow_validate(&j->ev,&kind_reason)){
+    /* NIP-13: below the relay minimum (when one is set). */
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
   } else if(event_verify_sig(&j->ev)){
@@ -820,8 +838,11 @@ static int parse_filters(yyjson_val *arr,size_t start,
   return 0;
 }
 static const char *filter_error_reason(int rc){
+  /* NIP-20 machine-readable prefixes: a filter shape this
+   * relay does not support is "unsupported:", a malformed
+   * filter is "error:" (CLOSED has no "invalid:"). */
   return rc==2?"unsupported: tag filter is not #<one letter> (NIP-01)"
-              :"invalid: bad filter (NIP-01)";
+              :"error: bad filter (NIP-01)";
 }
 static const char *auth_required_reason=
   "auth-required: private kinds are only served to their "

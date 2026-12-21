@@ -9,6 +9,7 @@
 #include "neg.h"
 #include "buf.h"
 #include "hex.h"
+#include "search.h"
 #include "sha256.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -49,6 +50,17 @@ static int record_cmp(const void *a,const void *b){
   return memcmp(ra->id,rb->id,32);
 }
 
+/* NIP-50 terms live in the content, not the metadata.
+ * Read lock held. */
+static int neg_search_ok(store *s,const filter *f,int32_t idx){
+  if(!f->search) return 1;
+  size_t rawlen; int32_t pin;
+  const char *raw=store_get_raw_borrow_idx(s,idx,&rawlen,&pin);
+  if(!raw) return 0;
+  int ok=search_score_raw(f->search,raw,rawlen)>0;
+  store_raw_release(s,raw,pin);
+  return ok;
+}
 static neg_set *set_build(store *s,const filter *f,const char *key,
                           uint64_t version,const viewer *viewer){
   neg_set *set=calloc(1,sizeof(neg_set));
@@ -92,7 +104,8 @@ static neg_set *set_build(store *s,const filter *f,const char *key,
     for(int i=0;i<nvecs;i++){
       for(size_t j=0;j<vlens[i];j++){
         const meta *m=&metas[vecs[i][j]];
-        if(!filter_match(f,m,now)||!privacy_visible(viewer,m)) continue;
+        if(!filter_match(f,m,now)||!privacy_visible(viewer,m)||
+           !neg_search_ok(s,f,vecs[i][j])) continue;
         if(set->n==cap){
           cap=cap?cap*2:1024;
           set->recs=realloc(set->recs,cap*sizeof(record));
@@ -108,7 +121,8 @@ static neg_set *set_build(store *s,const filter *f,const char *key,
     const meta *metas=store_metas(s,&nmeta);
     for(size_t i=0;i<nmeta;i++){
       if(!filter_match(f,&metas[i],now)||
-         !privacy_visible(viewer,&metas[i])) continue;
+         !privacy_visible(viewer,&metas[i])||
+         !neg_search_ok(s,f,(int32_t)i)) continue;
       if(set->n==cap){
         cap=cap?cap*2:4096;
         set->recs=realloc(set->recs,cap*sizeof(record));

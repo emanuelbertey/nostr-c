@@ -6,6 +6,7 @@
  * the port. */
 #include "server.h"
 #include "buf.h"
+#include "pow.h"
 #include "ws.h"
 #include "../include/nostrc.h"
 #include "compat.h"
@@ -25,13 +26,26 @@
 #endif
 #include <time.h>
 
-static const char *nip11_json=
-  "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
-  "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
-  "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,14,15,16,17,18,22,23,24,25,27,28,30,31,32,33,34,35,36,37,38,39,40,42,45,46,47,51,52,53,54,55,56,57,58,59,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,88,89,92,94,99],"
-  "\"limitation\":{\"max_message_length\":262144,"
-  "\"max_subscriptions\":200,\"max_filters\":50,"
-  "\"max_limit\":5000,\"auth_required\":false}}";
+/* Built once: limitation.min_pow_difficulty reflects the
+ * configured NIP-13 minimum (0 when none is set). */
+static const char *nip11_json(void){
+  static char json[1024];
+  static volatile int built=0;
+  if(!built){
+    snprintf(json,sizeof json,
+      "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
+      "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
+      "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,42,45,46,47,50,51,52,53,54,55,56,57,58,59,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,88,89,92,94,99],"
+      "\"limitation\":{\"max_message_length\":262144,"
+      "\"max_subscriptions\":200,\"max_filters\":50,"
+      "\"max_limit\":5000,\"min_pow_difficulty\":%d,"
+      "\"auth_required\":false}}",
+      pow_min_difficulty());
+    __sync_synchronize();
+    built=1;
+  }
+  return json;
+}
 
 void conn_ref(conn *c){ __sync_fetch_and_add(&c->refs,1); }
 static void conn_cleanup(conn *c);
@@ -334,11 +348,12 @@ static int conn_process_http(conn *c){
     c->state=1;
   } else {
     char reply[2048];
+    const char *info=nip11_json();
     int n=snprintf(reply,sizeof reply,
       "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"
       "Access-Control-Allow-Origin: *\r\n"
       "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-      strlen(nip11_json),nip11_json);
+      strlen(info),info);
     pthread_mutex_lock(&c->write_mu);
     out_add_locked(c,reply,n);
     pthread_mutex_unlock(&c->write_mu);

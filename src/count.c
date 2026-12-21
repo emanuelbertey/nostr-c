@@ -1,6 +1,7 @@
 /* NIP-45 COUNT. */
 #include "count.h"
 #include "hex.h"
+#include "search.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -10,10 +11,25 @@ static int all_full_hex(char **list,int n){
   return n>0;
 }
 
+/* NIP-50: content terms are not in the metadata, so a
+ * search filter checks the raw event. Read lock held. */
+static int search_ok(store *s,const filter *f,size_t idx){
+  if(!f->search) return 1;
+  size_t rawlen; int32_t pin;
+  const char *raw=store_get_raw_borrow_idx(s,(int32_t)idx,
+                                          &rawlen,&pin);
+  if(!raw) return 0;
+  int ok=search_score_raw(f->search,raw,rawlen)>0;
+  store_raw_release(s,raw,pin);
+  return ok;
+}
+
 static long count_one(store *s,const filter *f,int64_t now,
                       const viewer *viewer){
-  /* Fast counters cannot apply private visibility. */
-  int simple=!f->since&&!f->until&&!store_has_expired(s,now)&&
+  /* Fast counters cannot apply private visibility or
+   * search terms. */
+  int simple=!f->since&&!f->until&&!f->search&&
+             !store_has_expired(s,now)&&
              !privacy_filter_may_match_private(f);
   if(simple){
     if(!f->nids&&!f->nauthors&&!f->nkinds&&!f->ntags)
@@ -63,7 +79,8 @@ static long count_one(store *s,const filter *f,int64_t now,
   const meta *metas=store_metas(s,&nmeta);
   long n=0;
   for(size_t i=0;i<nmeta;i++)
-    if(filter_match(f,&metas[i],now)&&privacy_visible(viewer,&metas[i])) n++;
+    if(filter_match(f,&metas[i],now)&&
+       privacy_visible(viewer,&metas[i])&&search_ok(s,f,i)) n++;
   return n;
 }
 
@@ -81,7 +98,8 @@ long count_run(store *s,filter *filters,int nfilters,
     for(size_t i=0;i<nmeta;i++){
       if(!privacy_visible(viewer,&metas[i])) continue;
       for(int f=0;f<nfilters;f++)
-        if(filter_match(&filters[f],&metas[i],now)){ total++; break; }
+        if(filter_match(&filters[f],&metas[i],now)&&
+           search_ok(s,&filters[f],i)){ total++; break; }
     }
   }
   store_rdunlock(s);

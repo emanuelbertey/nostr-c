@@ -5,6 +5,7 @@
  * result: cursors hold meta indices directly. */
 #include "query.h"
 #include "hex.h"
+#include "search.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -14,18 +15,28 @@ typedef struct {
   int64_t created;
   char *raw;
   size_t rawlen;
+  int score; /* NIP-50 relevance, 0 for plain filters */
 } result;
 
 typedef struct { result *r; size_t n, cap; } results;
 static void results_push_owned(results *rs,const uint8_t id[32],
-                               int64_t created,char *raw,size_t rawlen){
+                               int64_t created,char *raw,size_t rawlen,
+                               int score){
   if(rs->n==rs->cap){
     rs->cap=rs->cap?rs->cap*2:128;
     rs->r=realloc(rs->r,rs->cap*sizeof(result));
   }
   result *r=&rs->r[rs->n++];
   memcpy(r->id,id,32); r->created=created;
-  r->raw=raw; r->rawlen=rawlen;
+  r->raw=raw; r->rawlen=rawlen; r->score=score;
+}
+/* Relevance first (NIP-50), then newest, then id: the
+ * same order plain results use once scores tie. */
+static int result_rank_cmp(const void *a,const void *b){
+  const result *ra=a,*rb=b;
+  if(ra->score!=rb->score) return ra->score<rb->score?1:-1;
+  if(ra->created!=rb->created) return ra->created<rb->created?1:-1;
+  return memcmp(ra->id,rb->id,32);
 }
 
 /* tiny id set for dedupe */
@@ -124,14 +135,38 @@ static void cand_push(candset *cs,ramvec rv){
   cs->total+=rv.n;
 }
 
+/* NIP-50: search results are collected, ranked by
+ * relevance and only then cut to the limit, so a search
+ * filter cannot stream newest-first like a plain one.
+ * Collection is capped; past the cap the ranking covers
+ * the newest matches seen so far. */
+#define SEARCH_COLLECT_CAP 50000
+static void emit_ranked(results *ranked,int limit,results *out,
+                        event_sink sink,void *sink_ctx,
+                        int *has_more){
+  if(ranked->n>1)
+    qsort(ranked->r,ranked->n,sizeof(result),result_rank_cmp);
+  size_t n=ranked->n;
+  if(n>(size_t)limit){ n=(size_t)limit; if(has_more) *has_more=1; }
+  for(size_t i=0;i<n;i++){
+    result *r=&ranked->r[i];
+    if(sink){ sink(sink_ctx,r->id,r->raw,r->rawlen,-1); free(r->raw); }
+    else results_push_owned(out,r->id,r->created,r->raw,
+                            r->rawlen,r->score);
+  }
+  for(size_t i=n;i<ranked->n;i++) free(ranked->r[i].raw);
+  free(ranked->r);
+  ranked->r=NULL; ranked->n=ranked->cap=0;
+}
+
 /* One filter, read lock held. */
 static void query_filter(store *s,const filter *f,int64_t now,results *out,
                          const viewer *viewer,
                          event_sink sink,void *sink_ctx,int *has_more){
   int limit=f->limit<0?500:(f->limit>5000?5000:f->limit);
   if(limit==0) return;
-  (void)out;
   int emitted=0;
+  results ranked={0};
   size_t nmeta;
   const meta *metas=store_metas(s,&nmeta);
   if(f->nids&&all_full_hex(f->ids,f->nids)){
@@ -141,20 +176,32 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
       const meta *m=store_meta_by_id(s,id);
       if(!m||!filter_match_skip(f,m,now,FILTER_SKIP_IDS)||
          !privacy_visible(viewer,m)) continue;
-      if(emitted>=limit){ if(has_more) *has_more=1; break; }
+      if(!f->search&&emitted>=limit){
+        if(has_more) *has_more=1; break;
+      }
       size_t rawlen; int32_t pin;
       const char *raw=store_get_raw_borrow_idx(
           s,(int32_t)(m-metas),&rawlen,&pin);
       if(raw){
-        if(sink) sink(sink_ctx,id,raw,rawlen,pin);
+        if(f->search){
+          int score=search_score_raw(f->search,raw,rawlen);
+          if(score){
+            char *copy=malloc(rawlen); memcpy(copy,raw,rawlen);
+            results_push_owned(&ranked,id,m->created,copy,
+                               rawlen,score);
+          }
+          store_raw_release(s,raw,pin);
+        } else if(sink) sink(sink_ctx,id,raw,rawlen,pin);
         else {
           char *copy=malloc(rawlen); memcpy(copy,raw,rawlen);
           store_raw_release(s,raw,pin);
-          results_push_owned(out,id,m->created,copy,rawlen);
+          results_push_owned(out,id,m->created,copy,rawlen,0);
         }
         emitted++;
       }
     }
+    if(f->search)
+      emit_ranked(&ranked,limit,out,sink,sink_ctx,has_more);
     return;
   }
   /* Build candidate driving sets, keep the smallest. */
@@ -257,29 +304,46 @@ static void query_filter(store *s,const filter *f,int64_t now,results *out,
     if(use_seen&&!idset_add(&seen,m->id)) continue;
     if(!filter_match_skip(f,m,now,best.skip)||
        !privacy_visible(viewer,m)) continue;
-    if(emitted>=limit){ if(has_more) *has_more=1; break; }
+    if(!f->search&&emitted>=limit){
+      if(has_more) *has_more=1; break;
+    }
     size_t rawlen; int32_t pin;
     const char *raw=store_get_raw_borrow_idx(s,idx,&rawlen,&pin);
     if(!raw) continue;
     last_idx=idx;
-    if(sink){
+    if(f->search){
+      int score=search_score_raw(f->search,raw,rawlen);
+      if(score){
+        char *copy=malloc(rawlen); memcpy(copy,raw,rawlen);
+        results_push_owned(&ranked,m->id,m->created,copy,
+                           rawlen,score);
+        if(ranked.n>=SEARCH_COLLECT_CAP){
+          store_raw_release(s,raw,pin);
+          if(has_more) *has_more=1;
+          break;
+        }
+      }
+      store_raw_release(s,raw,pin);
+    } else if(sink){
       sink(sink_ctx,m->id,raw,rawlen,pin);
     } else {
       char *copy=malloc(rawlen); memcpy(copy,raw,rawlen);
       store_raw_release(s,raw,pin);
-      results_push_owned(out,m->id,m->created,copy,rawlen);
+      results_push_owned(out,m->id,m->created,copy,rawlen,0);
     }
     emitted++;
   }
+  if(f->search)
+    emit_ranked(&ranked,limit,out,sink,sink_ctx,has_more);
   if(use_seen) idset_free(&seen);
   free(cursors);
   free(best.vecs);
 }
 
 static int result_cmp(const void *a,const void *b){
-  const result *ra=a,*rb=b;
-  if(ra->created!=rb->created) return ra->created<rb->created?1:-1;
-  return memcmp(ra->id,rb->id,32);
+  /* Multi-filter union: search hits keep their relevance
+   * order ahead of plain newest-first results. */
+  return result_rank_cmp(a,b);
 }
 
 void query_run(store *s,filter *filters,int nfilters,
