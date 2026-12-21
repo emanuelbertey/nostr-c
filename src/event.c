@@ -1,6 +1,7 @@
 /* Event parsing and verification (NIP-01). JSON via yyjson,
  * Schnorr via libsecp256k1. */
 #include "event.h"
+#include "validate.h"
 #include "buf.h"
 #include "hex.h"
 #include "sha256.h"
@@ -226,6 +227,7 @@ static int content_is_json_object(const char *content){
 }
 int event_validate_relay_kinds(const event *ev,const char **reason){
   *reason="";
+  if(validate_kinds(ev,reason)) return -1;
   /* Expiration shape (NIP-40): a non-numeric expiration
    * tag is malformed, not "never expires". */
   for(int i=0;i<ev->ntags;i++){

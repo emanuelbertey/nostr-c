@@ -28,7 +28,7 @@
 static const char *nip11_json=
   "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
   "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
-  "\"supported_nips\":[1,2,9,10,11,12,17,24,30,38,40,42,45,46,58,59,62,65,66,67,70,77,78],"
+  "\"supported_nips\":[1,2,3,4,9,10,11,12,14,17,18,24,25,30,31,36,38,39,40,42,45,46,58,59,62,65,66,67,70,77,78],"
   "\"limitation\":{\"max_message_length\":262144,"
   "\"max_subscriptions\":200,\"max_filters\":50,"
   "\"max_limit\":5000,\"auth_required\":false}}";

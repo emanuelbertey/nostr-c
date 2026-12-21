@@ -123,7 +123,7 @@ def main():
             except Exception:
                 time.sleep(0.05)
         check(info['supported_nips'] ==
-              [1,2,9,10,11,12,17,24,30,38,40,42,45,46,58,59,62,65,66,67,70,77,78],
+              [1,2,3,4,9,10,11,12,14,17,18,24,25,30,31,36,38,39,40,42,45,46,58,59,62,65,66,67,70,77,78],
               'NIP-11 declares the implemented NIPs')
         ws = WS(port)
         e1 = make_event(1, 'hola', [['t', 'bitcoin']])

@@ -643,6 +643,10 @@ static void write_task_run(nostrc_relay *r,write_task *t){
           case INS_REJECTED:
             send_ok(c,seg[i]->ev.id,0,"blocked: deleted, vanished or expired");
             break;
+          case INS_REJECTED_DELETE:
+            send_ok(c,seg[i]->ev.id,0,"blocked: cannot delete another "
+                    "author's event (NIP-09)");
+            break;
         }
         last_seq=seg[i]->seq;
       }
@@ -726,6 +730,9 @@ void *relay_write_loop(void *arg){
             send_ok(c,j->ev.id,1,"duplicate: already have this event");
           else if(items[idx].res==INS_SUPERSEDED)
             send_ok(c,j->ev.id,1,"duplicate: have a newer event");
+          else if(items[idx].res==INS_REJECTED_DELETE)
+            send_ok(c,j->ev.id,0,"blocked: cannot delete another "
+                    "author's event (NIP-09)");
           else
             send_ok(c,j->ev.id,0,"blocked: deleted, vanished or expired");
           last=j->seq;

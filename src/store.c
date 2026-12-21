@@ -862,6 +862,20 @@ int store_has_expired(store *s,int64_t now){
   return s->min_expiration>0 && s->min_expiration<=now;
 }
 
+/* A gift wrap (1059) may be deleted by its recipient: the
+ * wrap author is a throwaway key, so NIP-09 author-only
+ * deletion would make wraps undeletable (NIP-59). */
+static int meta_is_wrap_for(const meta *m,const uint8_t pub[32]){
+  if(m->kind!=1059) return 0;
+  for(int t=0;t<m->ntags;t++){
+    uint8_t p[32];
+    if(!strcmp(m->tags[t].name,"p")&&
+       !hex_decode(m->tags[t].value,strlen(m->tags[t].value),p,32)&&
+       !memcmp(p,pub,32)) return 1;
+  }
+  return 0;
+}
+
 /* NIP-09 / NIP-62 side effects, write lock held. */
 static void apply_deletion(store *s,const event *ev){
   for(int i=0;i<ev->ntags;i++){
@@ -870,16 +884,23 @@ static void apply_deletion(store *s,const event *ev){
       if(hex_decode(ev->tags[i].value,strlen(ev->tags[i].value),target,32))
         continue;
       int64_t idx=hmap_get(&s->by_id,target,32,-1);
+      const uint8_t *tomb_pub=ev->pub;
       if(idx>=0){
         meta *m=&s->metas[idx];
-        if(!m->deleted&&!memcmp(m->pub,ev->pub,32))
+        if(!m->deleted&&(!memcmp(m->pub,ev->pub,32)||
+                          meta_is_wrap_for(m,ev->pub))){
           meta_delete(s,m);
+          /* Recipient-deleted wrap: tombstone under the
+           * wrap author's key so republishing the same
+           * wrap is rejected too. */
+          tomb_pub=m->pub;
+        }
       }
       /* Tombstone so the event cannot come back. Keyed
        * by id+author: a foreign deletion request must
        * not block the real author's event. */
       uint8_t rec[64];
-      memcpy(rec,target,32); memcpy(rec+32,ev->pub,32);
+      memcpy(rec,target,32); memcpy(rec+32,tomb_pub,32);
       hmap_set(&s->tombstone,rec,64,1);
       log_append(s,LOG_TOMBSTONE,rec,64);
     } else if(!strcmp(ev->tags[i].name,"a")){
@@ -975,8 +996,9 @@ static enum insert_result insert_locked(store *s,const event *ev,
         if(hex_decode(ev->tags[i].value,strlen(ev->tags[i].value),
                       target,32)) continue;
         int64_t idx=hmap_get(&s->by_id,target,32,-1);
-        if(idx>=0&&memcmp(s->metas[idx].pub,ev->pub,32)){
-          res=INS_REJECTED; goto out;
+        if(idx>=0&&memcmp(s->metas[idx].pub,ev->pub,32)&&
+           !meta_is_wrap_for(&s->metas[idx],ev->pub)){
+          res=INS_REJECTED_DELETE; goto out;
         }
       } else if(!strcmp(ev->tags[i].name,"a")){
         const char *v=ev->tags[i].value;
@@ -984,7 +1006,7 @@ static enum insert_result insert_locked(store *s,const event *ev,
         if(c1&&strlen(c1+1)>=64){
           uint8_t pub[32];
           if(!hex_decode(c1+1,64,pub,32)&&memcmp(pub,ev->pub,32)){
-            res=INS_REJECTED; goto out;
+            res=INS_REJECTED_DELETE; goto out;
           }
         }
       }

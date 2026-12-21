@@ -36,7 +36,7 @@ add_library(nostrc SHARED
   src/config.c ${NET_SRC}
   src/event.c src/store.c src/filter.c src/query.c
   src/count.c src/neg.c src/ws.c src/server.c src/relay.c
-  src/auth.c src/privacy.c)
+  src/auth.c src/privacy.c src/validate.c)
 target_include_directories(nostrc PUBLIC include PRIVATE src)
 target_link_libraries(nostrc PRIVATE secp256k1 yyjson)
 if(WIN32)

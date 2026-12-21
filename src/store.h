@@ -26,7 +26,8 @@ enum insert_result {
   INS_INSERTED=0,   /* stored (or ephemeral accepted) */
   INS_DUPLICATE,    /* already have it */
   INS_SUPERSEDED,   /* replaceable: a newer one is stored */
-  INS_REJECTED      /* tombstone / vanish / invalid for kind */
+  INS_REJECTED,     /* tombstone / vanish / invalid for kind */
+  INS_REJECTED_DELETE /* NIP-09: deleting somebody else's event */
 };
 
 store *store_open(const char *dir);
