@@ -50,7 +50,8 @@ if(WIN32)
   # Embed the MinGW runtimes: the DLL must not need
   # libstdc++-6.dll or libwinpthread-1.dll next to it.
   target_link_options(nostrc PRIVATE
-    -static-libgcc -static-libstdc++
+    -static-libgcc -static-libstdc++)
+  target_link_libraries(nostrc PRIVATE
     -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
 elseif(ANDROID)
   # pthread and libm live inside Android libc.
