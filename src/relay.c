@@ -9,6 +9,7 @@
 #include "buf.h"
 #include "count.h"
 #include "delegation.h"
+#include "groups.h"
 #include "hex.h"
 #include "pow.h"
 #include "query.h"
@@ -237,7 +238,8 @@ void relay_fanout(nostrc_relay *r,const event *ev,
       if(node->keyhash!=h) continue; /* bucket collision */
       sub *s=node->s;
       if(s->removed||s->owner->dead||s->stamp==stamp) continue;
-      if(privacy_is_private_kind(ev->kind)){
+      if(privacy_is_private_kind(ev->kind)||
+         event_tag_value(ev,"h")){
         viewer v=auth_snapshot(s->owner);
         int vis=privacy_event_visible(&v,ev->kind,ev->pub,
                                       ev->tags,ev->ntags);
@@ -560,10 +562,16 @@ static void prepare_event(job *j){
       snprintf(j->reason,sizeof j->reason,
                "info: welcome (NIP-43)");
     }
-  } else if(event_is_ephemeral(j->ev.kind)){
-    j->action=ACT_EPHEMERAL;
   } else {
-    j->action=ACT_STORE;
+    /* NIP-29 groups: moderation/join/leave/invite are
+     * consumed or applied here, content addressed to a
+     * restricted group is gated, the rest stores. */
+    int grc=groups_handle(&j->ev,j->reason,sizeof j->reason);
+    if(grc<0) j->action=ACT_REJECT;
+    else if(grc>0) j->action=ACT_CONSUMED;
+    else if(event_is_ephemeral(j->ev.kind))
+      j->action=ACT_EPHEMERAL;
+    else j->action=ACT_STORE;
   }
   yyjson_doc_free(doc);
 }
@@ -906,7 +914,9 @@ static void handle_req(conn *c,yyjson_val *arr){
     free(filters); free(subid);
     return;
   }
-  int auth_hint=asks_private&&asks_public&&!authed;
+  viewer v=auth_snapshot(c);
+  int auth_hint=(asks_private&&asks_public&&!authed)||
+    groups_filter_needs_auth(filters,nfilters,v.pubs,v.n);
   if(auth_hint) auth_issue_challenge(c);
   conn_remove_sub(c,subid);
   sub *s=calloc(1,sizeof(sub));
@@ -921,7 +931,6 @@ static void handle_req(conn *c,yyjson_val *arr){
   buf_adds(&ctx.prefix,"[\"EVENT\",\"");
   buf_json_escape(&ctx.prefix,subid);
   buf_adds(&ctx.prefix,"\",");
-  viewer v=auth_snapshot(c);
   int has_more=0;
   query_run(c->relay->store,filters,nfilters,&v,req_sink2,&ctx,
             &has_more);

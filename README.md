@@ -11,7 +11,7 @@ engine dependency. The relay binary is `nostrc`.
 
 Implemented NIPs (only these): 1, 2, 3, 4, 5, 7, 8, 9, 10,
 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27,
-28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 45,
+28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 45,
 46, 47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
 62, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 77, 78, 82,
 84, 85, 86, 87, 88, 89, 90, 92, 94, 96, 98, 99, plus the
@@ -53,6 +53,16 @@ messages (A4), web bookmarks (B0), Blossom server lists
 (B7), code snippets (C0), chat messages (C7), geocaching
 (CC, embedded verification events included), slash
 commands (CD) and podcasts (F4).
+
+Relay-based groups (NIP-29) work end to end: create-group
+(9007) makes the creator admin and the relay signs the
+metadata/admins/members/roles lists (39000-39003);
+moderation 9000-9006 and 9008/9009, join/leave 9021/9022,
+single-use invite codes (never stored, so they cannot be
+read back), restricted groups only accept member content,
+private groups only serve members who authenticated, and
+delete-group purges the group's events. Group state
+persists in `groups.tsv` in the data directory.
 
 Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 24133, 23194-23197) are only served to their authenticated

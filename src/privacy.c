@@ -1,5 +1,6 @@
 /* Private-kind visibility (see privacy.h). */
 #include "privacy.h"
+#include "groups.h"
 #include "hex.h"
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,10 @@ int privacy_asks_public(filter *filters,int nfilters){
   return 0;
 }
 int privacy_filter_may_match_private(const filter *f){
+  /* A #h filter can match private-group events, whose
+   * visibility also depends on the viewer (NIP-29). */
+  for(int i=0;i<f->ntags;i++)
+    if(f->tags[i].name=='h') return 1;
   if(!f->has_kinds) return 1;
   for(int k=0;k<f->nkinds;k++)
     if(privacy_is_private_kind(f->kinds[k])) return 1;
@@ -47,6 +52,8 @@ static int viewer_has(const viewer *v,const uint8_t pub[32]){
 int privacy_event_visible(const viewer *v,int kind,
                           const uint8_t pub[32],
                           const tagv *tags,int ntags){
+  if(!groups_visible(v?v->pubs:NULL,v?v->n:0,kind,tags,ntags))
+    return 0;
   if(!privacy_is_private_kind(kind)) return 1;
   if(owner_only(kind)) return viewer_has(v,pub);
   if(kind==4&&viewer_has(v,pub)) return 1;
