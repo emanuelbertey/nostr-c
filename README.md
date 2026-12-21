@@ -9,10 +9,11 @@ mapped into memory (mmap on Linux/Android,
 CreateFileMapping on Windows); there is no database
 engine dependency. The relay binary is `nostrc`.
 
-Implemented NIPs (only these): 1, 2, 3, 4, 9, 10, 11,
-12, 14, 17, 18, 24, 25, 30, 31, 32, 34, 35, 36, 37, 38,
-39, 40, 42, 45, 46, 51, 52, 54, 56, 58, 59, 62, 64, 65,
-66, 67, 70, 72, 77, 78.
+Implemented NIPs (only these): 1, 2, 3, 4, 8, 9, 10, 11,
+12, 14, 17, 18, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35,
+36, 37, 38, 39, 40, 42, 45, 46, 51, 52, 53, 54, 56, 58,
+59, 62, 64, 65, 66, 67, 68, 70, 71, 72, 73, 77, 78, 88,
+99.
 
 Private kinds (4, 1059/21059, 78/30078, 31234/1234/10013,
 24133, 23194-23197) are only served to their authenticated

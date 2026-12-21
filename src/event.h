@@ -11,6 +11,9 @@ typedef struct {
                  * read/write marker, NIP-66 timeout scope) */
   char *extra2; /* fourth element, or "" */
   int nelems;   /* elements in the tag array */
+  char **elems; /* every element (owned copies), or NULL
+                 * in store metadata copies, which only
+                 * keep the first four fields above */
 } tagv;
 
 typedef struct {

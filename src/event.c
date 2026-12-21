@@ -66,6 +66,13 @@ int event_parse(yyjson_val *obj,event *ev){
     ev->tags[ev->ntags].extra=extra?xstrndup(yyjson_get_str(extra),yyjson_get_len(extra)):xstrndup("",0);
     ev->tags[ev->ntags].extra2=extra2?xstrndup(yyjson_get_str(extra2),yyjson_get_len(extra2)):xstrndup("",0);
     ev->tags[ev->ntags].nelems=(int)yyjson_arr_size(tag);
+    /* Keep every element: imeta fields, participant proofs
+     * and the like live past the fourth element. */
+    ev->tags[ev->ntags].elems=
+      calloc(yyjson_arr_size(tag),sizeof(char*));
+    yyjson_arr_foreach(tag,j,jmax,el)
+      ev->tags[ev->ntags].elems[j]=
+        xstrndup(yyjson_get_str(el),yyjson_get_len(el));
     ev->ntags++;
   }
   ev->content=xstrndup(yyjson_get_str(content),yyjson_get_len(content));
@@ -84,7 +91,15 @@ bad:
 }
 
 void event_free(event *ev){
-  for(int i=0;i<ev->ntags;i++){free(ev->tags[i].name);free(ev->tags[i].value);free(ev->tags[i].extra);free(ev->tags[i].extra2);}
+  for(int i=0;i<ev->ntags;i++){
+    free(ev->tags[i].name);free(ev->tags[i].value);
+    free(ev->tags[i].extra);free(ev->tags[i].extra2);
+    if(ev->tags[i].elems){
+      for(int j=0;j<ev->tags[i].nelems;j++)
+        free(ev->tags[i].elems[j]);
+      free(ev->tags[i].elems);
+    }
+  }
   free(ev->tags); ev->tags=NULL; ev->ntags=0;
   free(ev->content); ev->content=NULL;
 }
