@@ -685,8 +685,13 @@ static void write_task_run(nostrc_relay *r,write_task *t){
       for(int i=0;i<n;i++){
         switch(items[i].res){
           case INS_INSERTED:
-            relay_fanout(r,&seg[i]->ev,seg[i]->raw,seg[i]->rawlen);
+            /* OK before fanout: fanout appends run on
+             * worker threads, so dispatching first let a
+             * publisher's own subscription delivery race
+             * ahead of its OK. The event is already
+             * stored either way. */
             send_ok(c,seg[i]->ev.id,1,"");
+            relay_fanout(r,&seg[i]->ev,seg[i]->raw,seg[i]->rawlen);
             break;
           case INS_DUPLICATE:
             send_ok(c,seg[i]->ev.id,1,"duplicate: already have this event");
@@ -716,8 +721,8 @@ static void write_task_run(nostrc_relay *r,write_task *t){
       else if(j->action==ACT_CONSUMED)
         send_ok(c,j->ev.id,1,j->reason);
       else if(j->action==ACT_EPHEMERAL){
-        relay_fanout(r,&j->ev,j->raw,j->rawlen);
         send_ok(c,j->ev.id,1,"");
+        relay_fanout(r,&j->ev,j->raw,j->rawlen);
       } else send_notice(c,j->reason);
       last_seq=j->seq;
       j=j->next;
@@ -781,8 +786,8 @@ void *relay_write_loop(void *arg){
         uint64_t last=0;
         for(job *j=tasks[i]->head;j;j=j->next,idx++){
           if(items[idx].res==INS_INSERTED){
-            relay_fanout(r,&j->ev,j->raw,j->rawlen);
             send_ok(c,j->ev.id,1,"");
+            relay_fanout(r,&j->ev,j->raw,j->rawlen);
           } else if(items[idx].res==INS_DUPLICATE)
             send_ok(c,j->ev.id,1,"duplicate: already have this event");
           else if(items[idx].res==INS_SUPERSEDED)
