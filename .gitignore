@@ -1,0 +1,6 @@
+build/
+data/
+*.db/
+__pycache__/
+*.pyc
+relay.toml

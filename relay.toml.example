@@ -1,0 +1,8 @@
+# Thread counts for the relay pipeline. Copy to relay.toml
+# or pass --config FILE. Flags and NOSTRC_*_THREADS
+# environment variables override these values.
+[threads]
+net = 1
+verify = 4
+write = 1
+query = 2

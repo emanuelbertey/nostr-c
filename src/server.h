@@ -1,0 +1,98 @@
+#ifndef SERVER_H
+#define SERVER_H
+#include "buf.h"
+#include "config.h"
+#include "filter.h"
+#include "neg.h"
+#include "net.h"
+#include "pipeline.h"
+#include "ws.h"
+#include <pthread.h>
+#include <sys/uio.h>
+
+typedef struct sub {
+  conn *owner;
+  char *id;
+  filter *filters;
+  int nfilters;
+  struct sub *next;      /* global list */
+  struct sub *next_conn; /* owner list */
+  int removed;
+  uint64_t stamp;
+} sub;
+
+typedef struct neg_entry {
+  char *id;
+  neg_session *session;
+  struct neg_entry *next;
+} neg_entry;
+
+struct conn {
+  int fd;
+  pthread_mutex_t write_mu;
+  buf out; /* framed bytes pending flush */
+  struct conn *next_all;
+  struct conn *next_dirty;
+  int in_dirty;
+  struct nostrc_relay *relay;
+  sub *subs;
+  neg_entry *negs;
+  volatile int dead;
+  /* net-thread owned state */
+  net_loop *loop;
+  int net_idx;
+  int state;          /* 0=http headers, 1=websocket, 2=closing */
+  int read_closed;
+  int close_after_flush;
+  int read_paused;
+  buf in;
+  ws_parser parser;
+  /* lifecycle: net ref + one ref per queued job/dirty mark */
+  volatile int refs;
+  /* pipeline sequencer (pipe_mu) */
+  uint64_t seq_next, seq_expect;
+  job *pending_head, *pending_tail;
+  int queued;
+};
+
+struct nostrc_relay {
+  store *store;
+  int port;
+  volatile int running;
+  nostrc_threads threads;
+  /* net stage */
+  net_loop **loops;
+  int *listen_fds;
+  pthread_t *net_tids;
+  pthread_mutex_t dirty_mu;
+  conn **dirty_heads; /* one list per net loop */
+  /* pipeline pools + sequencer */
+  pthread_t *verify_tids, *write_tids, *query_tids;
+  pthread_mutex_t pipe_mu;
+  pthread_cond_t verify_cond, write_cond, query_cond;
+  job *verify_head, *verify_tail;
+  write_task *write_head, *write_tail;
+  job *query_head, *query_tail;
+  long inflight;      /* jobs submitted, not yet done */
+  int pipe_shutdown;
+  /* subscriptions / connections */
+  pthread_mutex_t subs_mu;
+  sub *all_subs;
+  pthread_mutex_t conns_mu;
+  conn *all_conns;
+  volatile uint64_t appends;
+};
+
+/* relay.c */
+void relay_fanout(struct nostrc_relay *r,const event *ev,
+                  const char *raw,size_t rawlen);
+void relay_conn_closed(conn *c);
+int conn_send(conn *c,const char *data,size_t len);
+void conn_append_parts(conn *c,struct iovec *parts,int nparts);
+void conn_append_frame(conn *c,int opcode,const char *data,size_t len);
+void conn_flush(conn *c);
+int conn_writev(conn *c,struct iovec *iov,int niov);
+void conn_ref(conn *c);
+void conn_unref(conn *c);
+void conn_mark_dirty(conn *c);
+#endif

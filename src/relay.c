@@ -1,0 +1,808 @@
+/* Message dispatch: NIP-01 EVENT/REQ/CLOSE, NIP-45 COUNT,
+ * NIP-77 NEG-OPEN/NEG-MSG/NEG-CLOSE. Kind semantics for
+ * NIP-9/17/24/30/38/40/46/58/59/62/65/70/78 live in store.c
+ * (deletion, vanish, expiration, replaceable/addressable)
+ * and in the checks below (gift wrap, protected). */
+#include "server.h"
+#include "buf.h"
+#include "count.h"
+#include "hex.h"
+#include "query.h"
+#include "ws.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Subscription index: bucket by first tag value, author,
+ * kind, or generic, so fanout only tests candidate subs. */
+typedef struct sub_node {
+  sub *s;
+  struct sub_node *next;
+} sub_node;
+#define SUB_BUCKETS 8192
+static sub_node *sub_buckets[SUB_BUCKETS];
+static uint64_t fanout_stamp=0;
+static unsigned bucket_hash(const char *key,size_t len){
+  uint64_t h=1469598103934665603ULL;
+  for(size_t i=0;i<len;i++){h^=(uint8_t)key[i];h*=1099511628211ULL;}
+  return h&(SUB_BUCKETS-1);
+}
+static void sub_index_add(const char *key,size_t len,sub *s){
+  unsigned b=bucket_hash(key,len);
+  sub_node *node=malloc(sizeof(sub_node));
+  node->s=s;
+  /* store key hash in node via separate array is overkill:
+   * buckets are keyed by hash only, collisions just add
+   * candidates that filter_match then rejects. */
+  node->next=sub_buckets[b];
+  sub_buckets[b]=node;
+}
+static void sub_index_register(sub *s){
+  for(int i=0;i<s->nfilters;i++){
+    filter *f=&s->filters[i];
+    if(f->ntags>0){
+      for(int v=0;v<f->tags[0].nvals;v++){
+        buf key; buf_init(&key);
+        buf_addc(&key,'t'); buf_addc(&key,f->tags[0].name);
+        buf_adds(&key,f->tags[0].vals[v]);
+        sub_index_add(key.p,key.len,s);
+        buf_free(&key);
+      }
+    } else if(f->nauthors){
+      for(int a=0;a<f->nauthors;a++){
+        buf key; buf_init(&key);
+        buf_addc(&key,'a'); buf_adds(&key,f->authors[a]);
+        sub_index_add(key.p,key.len,s);
+        buf_free(&key);
+      }
+    } else if(f->nkinds){
+      for(int k=0;k<f->nkinds;k++){
+        char key[16];
+        int n=snprintf(key,sizeof key,"k%d",f->kinds[k]);
+        sub_index_add(key,n,s);
+      }
+    } else {
+      sub_index_add("g",1,s);
+    }
+  }
+}
+static char *xstrndup(const char *s,size_t n){
+  char *p=malloc(n+1); memcpy(p,s,n); p[n]=0; return p;
+}
+static void buf_json_escape(buf *b,const char *s){
+  for(;*s;s++){
+    if(*s=='"'||*s=='\\') buf_addc(b,'\\');
+    if((unsigned char)*s<0x20) buf_addc(b,' ');
+    else buf_addc(b,*s);
+  }
+}
+static void send_notice(conn *c,const char *msg){
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"NOTICE\",\"");
+  buf_json_escape(&b,msg);
+  buf_adds(&b,"\"]");
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+}
+static void send_ok(conn *c,const uint8_t id[32],int ok,const char *msg){
+  char hex[65]; hex_encode(id,32,hex);
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"OK\",\""); buf_adds(&b,hex);
+  buf_adds(&b,ok?"\",true,\"":"\",false,\"");
+  buf_json_escape(&b,msg);
+  buf_adds(&b,"\"]");
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+}
+static void send_closed(conn *c,const char *subid,const char *msg){
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"CLOSED\",\"");
+  buf_json_escape(&b,subid);
+  buf_adds(&b,"\",\"");
+  buf_json_escape(&b,msg);
+  buf_adds(&b,"\"]");
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+}
+
+/* ---- subscriptions ---- */
+static void sub_unlink_global(nostrc_relay *r,sub *target){
+  pthread_mutex_lock(&r->subs_mu);
+  sub **pp=&r->all_subs;
+  while(*pp&&*pp!=target) pp=&(*pp)->next;
+  if(*pp) *pp=target->next;
+  pthread_mutex_unlock(&r->subs_mu);
+}
+static void sub_free(sub *s){
+  s->removed=1;
+  free(s->id); s->id=NULL;
+  for(int i=0;i<s->nfilters;i++) filter_free(&s->filters[i]);
+  free(s->filters); s->filters=NULL; s->nfilters=0;
+  /* struct itself stays: index nodes point at it */
+}
+static void conn_remove_sub(conn *c,const char *id){
+  sub **pp=&c->subs;
+  while(*pp){
+    if(!strcmp((*pp)->id,id)){
+      sub *dead=*pp;
+      *pp=dead->next_conn;
+      sub_unlink_global(c->relay,dead);
+      sub_free(dead);
+      return;
+    }
+    pp=&(*pp)->next_conn;
+  }
+}
+
+void relay_conn_closed(conn *c){
+  while(c->subs){
+    sub *dead=c->subs;
+    c->subs=dead->next_conn;
+    sub_unlink_global(c->relay,dead);
+    sub_free(dead);
+  }
+  while(c->negs){
+    neg_entry *dead=c->negs;
+    c->negs=dead->next;
+    neg_close(dead->session);
+    free(dead->id); free(dead);
+  }
+}
+
+/* Fanout: match subscriptions (identical filters share the
+ * match result), append frames to per-conn output buffers. */
+void relay_fanout(nostrc_relay *r,const event *ev,
+                  const char *raw,size_t rawlen){
+  meta m;
+  memset(&m,0,sizeof m);
+  memcpy(m.id,ev->id,32); memcpy(m.pub,ev->pub,32);
+  m.created=ev->created; m.kind=ev->kind;
+  m.tags=ev->tags; m.ntags=ev->ntags;
+  m.expiration=ev->expiration;
+  int64_t now=(int64_t)time(NULL);
+  pthread_mutex_lock(&r->subs_mu);
+  uint64_t stamp=++fanout_stamp;
+  /* Candidate buckets: generic, kind, author, each tag. */
+  char kind_key[16];
+  int kind_len=snprintf(kind_key,sizeof kind_key,"k%d",ev->kind);
+  char pubhex[65]; hex_encode(ev->pub,32,pubhex);
+  buf author_key; buf_init(&author_key);
+  buf_addc(&author_key,'a'); buf_adds(&author_key,pubhex);
+  const char *keys[40]; size_t klens[40]; int nkeys=0;
+  char *owned[40]; int nowned=0;
+  keys[nkeys]="g"; klens[nkeys++]=1;
+  keys[nkeys]=kind_key; klens[nkeys++]=kind_len;
+  keys[nkeys]=author_key.p; klens[nkeys++]=author_key.len;
+  for(int i=0;i<ev->ntags&&nkeys<40;i++){
+    if(strlen(ev->tags[i].name)!=1) continue;
+    buf key; buf_init(&key);
+    buf_addc(&key,'t'); buf_addc(&key,ev->tags[i].name[0]);
+    buf_adds(&key,ev->tags[i].value);
+    owned[nowned]=key.p;
+    keys[nkeys]=key.p; klens[nkeys++]=key.len;
+    nowned++;
+  }
+  /* Collect matches under subs_mu, append outside it:
+   * holding the global lock across 1000 appends serialized
+   * every writer thread behind one fanout. */
+  typedef struct { conn *c; char *prefix; size_t plen; } hit;
+  hit *hits=NULL; size_t nhits=0,caphits=0;
+  for(int ki=0;ki<nkeys;ki++){
+    unsigned b=bucket_hash(keys[ki],klens[ki]);
+    for(sub_node *node=sub_buckets[b];node;node=node->next){
+      sub *s=node->s;
+      if(s->removed||s->owner->dead||s->stamp==stamp) continue;
+      s->stamp=stamp;
+      int match=0;
+      for(int i=0;i<s->nfilters&&!match;i++)
+        match=filter_match(&s->filters[i],&m,now);
+      if(!match) continue;
+      buf prefix; buf_init(&prefix);
+      buf_adds(&prefix,"[\"EVENT\",\"");
+      buf_json_escape(&prefix,s->id);
+      buf_adds(&prefix,"\",");
+      if(nhits==caphits){
+        caphits=caphits?caphits*2:64;
+        hits=realloc(hits,caphits*sizeof(hit));
+      }
+      conn_ref(s->owner);
+      hits[nhits].c=s->owner;
+      hits[nhits].prefix=prefix.p;
+      hits[nhits].plen=prefix.len;
+      nhits++;
+    }
+  }
+  for(int i=0;i<nowned;i++) free(owned[i]);
+  buf_free(&author_key);
+  pthread_mutex_unlock(&r->subs_mu);
+  for(size_t i=0;i<nhits;i++){
+    struct iovec parts[3]={
+      {hits[i].prefix,hits[i].plen},
+      {(void*)raw,rawlen},
+      {"]",1}
+    };
+    conn_append_parts(hits[i].c,parts,3);
+    free(hits[i].prefix);
+    conn_unref(hits[i].c);
+  }
+  free(hits);
+}
+
+/* ---- pipeline: verify -> sequencer -> write/query ---- */
+/* Verify stage (verify_threads): parse + id hash + Schnorr.
+ * This is the CPU-heavy stage (Schnorr ~68 us/event here);
+ * it runs parallel across connections. */
+static void prepare_event(job *j){
+  yyjson_doc *doc=yyjson_read(j->msg,j->len,0);
+  if(!doc){ j->action=ACT_NOTICE; snprintf(j->reason,sizeof j->reason,"invalid: bad JSON"); return; }
+  yyjson_val *root=yyjson_doc_get_root(doc);
+  yyjson_val *obj=yyjson_is_arr(root)?yyjson_arr_get(root,1):NULL;
+  if(!obj){
+    j->action=ACT_NOTICE;
+    snprintf(j->reason,sizeof j->reason,"invalid: missing event");
+    yyjson_doc_free(doc); return;
+  }
+  if(event_parse(obj,&j->ev)){
+    j->action=ACT_NOTICE;
+    snprintf(j->reason,sizeof j->reason,"invalid: malformed event");
+    yyjson_doc_free(doc); return;
+  }
+  j->ev_valid=1;
+  const char *brace=strchr(j->msg,'{');
+  if(brace){
+    size_t rawlen=j->len-(brace-j->msg);
+    while(rawlen&&brace[rawlen-1]!='}') rawlen--;
+    j->raw=malloc(rawlen); memcpy(j->raw,brace,rawlen);
+    j->rawlen=rawlen;
+  }
+  if(event_verify(obj,&j->ev)){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
+  } else if(j->ev.is_protected){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"blocked: protected event");
+  } else if(j->ev.kind==1059&&!event_tag_value(&j->ev,"p")){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"invalid: gift wrap without p tag");
+  } else if(event_is_ephemeral(j->ev.kind)){
+    j->action=ACT_EPHEMERAL;
+  } else {
+    j->action=ACT_STORE;
+  }
+  yyjson_doc_free(doc);
+}
+
+/* pipe_mu held. Release the head job(s) of this conn when
+ * they are next in sequence: consecutive prepared EVENTs
+ * become one write task (group commit), a non-EVENT goes
+ * to the query pool. One task in flight per conn. */
+static void try_release_locked(nostrc_relay *r,conn *c){
+  job *head=c->pending_head;
+  if(!head||head->dispatched||head->seq!=c->seq_expect) return;
+  if(!head->is_event){
+    head->dispatched=1;
+    head->qnext=NULL;
+    if(r->query_tail) r->query_tail->qnext=head; else r->query_head=head;
+    r->query_tail=head;
+    pthread_cond_signal(&r->query_cond);
+    return;
+  }
+  if(!head->prepared) return;
+  write_task *t=calloc(1,sizeof(write_task));
+  job *last=NULL;
+  for(job *j=head;j&&j->is_event&&j->prepared&&t->n<128;j=j->next){
+    j->dispatched=1; last=j; t->n++;
+  }
+  t->head=head;
+  /* detach batch from pending list */
+  c->pending_head=last->next;
+  if(!c->pending_head) c->pending_tail=NULL;
+  last->next=NULL;
+  if(r->write_tail) r->write_tail->next=t; else r->write_head=t;
+  r->write_tail=t;
+  pthread_cond_signal(&r->write_cond);
+}
+/* pipe_mu held by caller via relay_jobs_done. */
+static void jobs_done_locked(nostrc_relay *r,conn *c,uint64_t last_seq){
+  c->seq_expect=last_seq+1;
+  try_release_locked(r,c);
+}
+static void job_free(job *j){
+  if(j->ev_valid) event_free(&j->ev);
+  free(j->raw); free(j->msg); free(j);
+}
+
+void relay_submit(conn *c,char *msg,size_t len){
+  nostrc_relay *r=c->relay;
+  job *j=calloc(1,sizeof(job));
+  j->c=c; j->msg=msg; j->len=len;
+  /* cheap classification: ["EVENT" prefix (spaces allowed) */
+  const char *p=msg;
+  while(*p==' '||*p=='\t') p++;
+  j->is_event=!strncmp(p,"[\"EVENT\"",8);
+  conn_ref(c);
+  pthread_mutex_lock(&r->pipe_mu);
+  j->seq=c->seq_next++;
+  c->queued++;
+  r->inflight++;
+  if(c->pending_tail) c->pending_tail->next=j; else c->pending_head=j;
+  c->pending_tail=j;
+  if(j->is_event){
+    if(r->verify_tail) r->verify_tail->vnext=j; else r->verify_head=j;
+    r->verify_tail=j;
+    pthread_cond_signal(&r->verify_cond);
+  } else {
+    try_release_locked(r,c);
+  }
+  pthread_mutex_unlock(&r->pipe_mu);
+}
+
+void *relay_verify_loop(void *arg){
+  nostrc_relay *r=arg;
+  for(;;){
+    pthread_mutex_lock(&r->pipe_mu);
+    while(!r->verify_head&&!(r->pipe_shutdown&&r->inflight==0))
+      pthread_cond_wait(&r->verify_cond,&r->pipe_mu);
+    if(!r->verify_head){ pthread_mutex_unlock(&r->pipe_mu); break; }
+    job *j=r->verify_head;
+    r->verify_head=j->vnext;
+    if(!r->verify_head) r->verify_tail=NULL;
+    j->vnext=NULL;
+    pthread_mutex_unlock(&r->pipe_mu);
+    prepare_event(j);
+    pthread_mutex_lock(&r->pipe_mu);
+    j->prepared=1;
+    try_release_locked(r,j->c);
+    pthread_mutex_unlock(&r->pipe_mu);
+  }
+  return NULL;
+}
+
+/* Write stage (write_threads): group commit + fanout + OK,
+ * in per-connection sequence order. */
+static void write_task_run(nostrc_relay *r,write_task *t){
+  job *j=t->head;
+  uint64_t last_seq=0;
+  conn *c=j->c;
+  while(j){
+    if(j->action==ACT_STORE){
+      /* collect the consecutive STORE segment */
+      job *seg[128]; int n=0;
+      while(j&&j->action==ACT_STORE&&n<128){ seg[n++]=j; j=j->next; }
+      insert_item items[128];
+      for(int i=0;i<n;i++){
+        items[i].ev=&seg[i]->ev;
+        items[i].raw=seg[i]->raw;
+        items[i].rawlen=seg[i]->rawlen;
+      }
+      store_insert_batch(r->store,items,n);
+      for(int i=0;i<n;i++){
+        switch(items[i].res){
+          case INS_INSERTED:
+            relay_fanout(r,&seg[i]->ev,seg[i]->raw,seg[i]->rawlen);
+            send_ok(c,seg[i]->ev.id,1,"");
+            break;
+          case INS_DUPLICATE:
+            send_ok(c,seg[i]->ev.id,1,"duplicate: already have this event");
+            break;
+          case INS_SUPERSEDED:
+            send_ok(c,seg[i]->ev.id,1,"duplicate: have a newer event");
+            break;
+          case INS_REJECTED:
+            send_ok(c,seg[i]->ev.id,0,"blocked: deleted, vanished or expired");
+            break;
+        }
+        last_seq=seg[i]->seq;
+      }
+    } else {
+      if(j->action==ACT_REJECT) send_ok(c,j->ev.id,0,j->reason);
+      else if(j->action==ACT_EPHEMERAL){
+        relay_fanout(r,&j->ev,j->raw,j->rawlen);
+        send_ok(c,j->ev.id,1,"");
+      } else send_notice(c,j->reason);
+      last_seq=j->seq;
+      j=j->next;
+    }
+  }
+  /* unlink done jobs from pending (batch already detached
+   * for EVENTs; pending_head points past them) and release
+   * the next task for this conn. */
+  pthread_mutex_lock(&r->pipe_mu);
+  c->queued-=t->n;
+  r->inflight-=t->n;
+  jobs_done_locked(r,c,last_seq);
+  pthread_mutex_unlock(&r->pipe_mu);
+  j=t->head;
+  while(j){ job *next=j->next; conn_unref(c); job_free(j); j=next; }
+  free(t);
+}
+void *relay_write_loop(void *arg){
+  nostrc_relay *r=arg;
+  for(;;){
+    pthread_mutex_lock(&r->pipe_mu);
+    while(!r->write_head&&!(r->pipe_shutdown&&r->inflight==0))
+      pthread_cond_wait(&r->write_cond,&r->pipe_mu);
+    if(!r->write_head){ pthread_mutex_unlock(&r->pipe_mu); break; }
+    write_task *t=r->write_head;
+    r->write_head=t->next;
+    if(!r->write_head) r->write_tail=NULL;
+    /* Coalesce ready all-store tasks from other conns into
+     * one group commit: verify finishes out of order, so a
+     * single conn often releases batches of 1-4 events and
+     * LevelDB would pay a write per handful. Per-conn order
+     * is preserved; cross-conn order is not required. */
+    write_task *extra[64]; int nextra=0,total=t->n;
+    int all_store=1;
+    for(job *j=t->head;j;j=j->next) if(j->action!=ACT_STORE) all_store=0;
+    if(all_store){
+      while(r->write_head&&total<128&&nextra<64){
+        write_task *x=r->write_head;
+        int xs=1;
+        for(job *j=x->head;j;j=j->next) if(j->action!=ACT_STORE) xs=0;
+        if(!xs) break;
+        r->write_head=x->next;
+        if(!r->write_head) r->write_tail=NULL;
+        extra[nextra++]=x; total+=x->n;
+      }
+    }
+    pthread_mutex_unlock(&r->pipe_mu);
+    if(nextra){
+      insert_item items[256]; int n=0;
+      write_task *tasks[65]; tasks[0]=t;
+      for(int i=0;i<nextra;i++) tasks[i+1]=extra[i];
+      for(int i=0;i<=nextra;i++)
+        for(job *j=tasks[i]->head;j;j=j->next){
+          items[n].ev=&j->ev; items[n].raw=j->raw;
+          items[n].rawlen=j->rawlen; n++;
+        }
+      store_insert_batch(r->store,items,n);
+      int idx=0;
+      for(int i=0;i<=nextra;i++){
+        conn *c=tasks[i]->head->c;
+        uint64_t last=0;
+        for(job *j=tasks[i]->head;j;j=j->next,idx++){
+          if(items[idx].res==INS_INSERTED){
+            relay_fanout(r,&j->ev,j->raw,j->rawlen);
+            send_ok(c,j->ev.id,1,"");
+          } else if(items[idx].res==INS_DUPLICATE)
+            send_ok(c,j->ev.id,1,"duplicate: already have this event");
+          else if(items[idx].res==INS_SUPERSEDED)
+            send_ok(c,j->ev.id,1,"duplicate: have a newer event");
+          else
+            send_ok(c,j->ev.id,0,"blocked: deleted, vanished or expired");
+          last=j->seq;
+        }
+        pthread_mutex_lock(&r->pipe_mu);
+        c->queued-=tasks[i]->n;
+        r->inflight-=tasks[i]->n;
+        jobs_done_locked(r,c,last);
+        pthread_mutex_unlock(&r->pipe_mu);
+        job *j=tasks[i]->head;
+        while(j){ job *nx=j->next; conn_unref(c); job_free(j); j=nx; }
+        free(tasks[i]);
+      }
+    } else {
+      write_task_run(r,t);
+    }
+  }
+  return NULL;
+}
+
+/* ---- REQ ---- */
+/* Batched writev sink: frame header + shared EVENT prefix
+ * + pinned raw + "]" as iovecs, flushed every 128 events.
+ * Raw points into the store cache (pinned), so a warm
+ * answer copies nothing in user space; the only copy is
+ * the kernel's into the socket buffer. */
+#define REQ_BATCH 128
+typedef struct {
+  conn *c; buf prefix;
+  struct iovec iov[REQ_BATCH*4];
+  unsigned char hdrs[REQ_BATCH][10];
+  const char *raws[REQ_BATCH];
+  int32_t pins[REQ_BATCH];
+  int n; size_t bytes;
+} req_ctx2;
+static void req_flush(req_ctx2 *ctx){
+  if(!ctx->n) return;
+  conn_writev(ctx->c,ctx->iov,ctx->n*4);
+  for(int i=0;i<ctx->n;i++)
+    store_raw_release(ctx->c->relay->store,ctx->raws[i],ctx->pins[i]);
+  ctx->n=0; ctx->bytes=0;
+}
+static void req_sink2(void *vctx,const uint8_t id[32],
+                      const char *raw,size_t rawlen,int32_t pin){
+  (void)id;
+  req_ctx2 *ctx=vctx;
+  if(pin<0){
+    /* Unpinned raw dies after this call (multi-filter
+     * results): flush the batch, then copy this one frame
+     * through the output buffer. */
+    req_flush(ctx);
+    struct iovec parts[3]={{ctx->prefix.p,ctx->prefix.len},
+                           {(void*)raw,rawlen},{"]",1}};
+    conn_append_parts(ctx->c,parts,3);
+    return;
+  }
+  int i=ctx->n;
+  size_t framelen=ctx->prefix.len+rawlen+1;
+  int hlen=ws_frame_header(ctx->hdrs[i],framelen);
+  ctx->iov[i*4+0]=(struct iovec){ctx->hdrs[i],(size_t)hlen};
+  ctx->iov[i*4+1]=(struct iovec){ctx->prefix.p,ctx->prefix.len};
+  ctx->iov[i*4+2]=(struct iovec){(void*)raw,rawlen};
+  ctx->iov[i*4+3]=(struct iovec){"]",1};
+  ctx->raws[i]=raw; ctx->pins[i]=pin;
+  ctx->n++; ctx->bytes+=framelen+(size_t)hlen;
+  if(ctx->n>=REQ_BATCH||ctx->bytes>=256*1024) req_flush(ctx);
+}
+
+static int parse_filters(yyjson_val *arr,size_t start,
+                         filter **out,int *nout){
+  size_t n=yyjson_arr_size(arr);
+  if(n<=start) return -1;
+  *nout=n-start;
+  if(*nout>50) return -1;
+  *out=calloc(*nout,sizeof(filter));
+  for(int i=0;i<*nout;i++){
+    if(filter_parse(yyjson_arr_get(arr,start+i),&(*out)[i])){
+      for(int j=0;j<i;j++) filter_free(&(*out)[j]);
+      free(*out);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void handle_req(conn *c,yyjson_val *arr){
+  yyjson_val *idv=yyjson_arr_get(arr,1);
+  if(!yyjson_is_str(idv)){ send_notice(c,"invalid: subscription id"); return; }
+  char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  filter *filters=NULL; int nfilters=0;
+  if(parse_filters(arr,2,&filters,&nfilters)){
+    send_closed(c,subid,"invalid: bad filter");
+    free(subid);
+    return;
+  }
+  conn_remove_sub(c,subid);
+  sub *s=calloc(1,sizeof(sub));
+  s->owner=c; s->id=subid; s->filters=filters; s->nfilters=nfilters;
+  s->next_conn=c->subs; c->subs=s;
+  pthread_mutex_lock(&c->relay->subs_mu);
+  s->next=c->relay->all_subs;
+  c->relay->all_subs=s;
+  sub_index_register(s);
+  pthread_mutex_unlock(&c->relay->subs_mu);
+  req_ctx2 ctx={0}; ctx.c=c; buf_init(&ctx.prefix);
+  buf_adds(&ctx.prefix,"[\"EVENT\",\"");
+  buf_json_escape(&ctx.prefix,subid);
+  buf_adds(&ctx.prefix,"\",");
+  query_run(c->relay->store,filters,nfilters,req_sink2,&ctx);
+  req_flush(&ctx);
+  buf_free(&ctx.prefix);
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"EOSE\",\"");
+  buf_json_escape(&b,subid);
+  buf_adds(&b,"\"]");
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+}
+
+/* ---- COUNT ---- */
+static void handle_count(conn *c,yyjson_val *arr){
+  yyjson_val *idv=yyjson_arr_get(arr,1);
+  if(!yyjson_is_str(idv)){ send_notice(c,"invalid: count id"); return; }
+  char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  filter *filters=NULL; int nfilters=0;
+  if(parse_filters(arr,2,&filters,&nfilters)){
+    send_closed(c,subid,"invalid: bad filter");
+    free(subid);
+    return;
+  }
+  long n=count_run(c->relay->store,filters,nfilters);
+  buf b; buf_init(&b);
+  buf_adds(&b,"[\"COUNT\",\"");
+  buf_json_escape(&b,subid);
+  char tmp[64];
+  snprintf(tmp,sizeof tmp,"\",{\"count\":%ld}]",n);
+  buf_adds(&b,tmp);
+  conn_send(c,b.p,b.len);
+  buf_free(&b);
+  for(int i=0;i<nfilters;i++) filter_free(&filters[i]);
+  free(filters); free(subid);
+}
+
+/* ---- NEG ---- */
+static void handle_neg_open(conn *c,yyjson_val *arr,const char *msg){
+  yyjson_val *idv=yyjson_arr_get(arr,1);
+  yyjson_val *filterv=yyjson_arr_get(arr,2);
+  yyjson_val *msgv=yyjson_arr_get(arr,3);
+  if(!yyjson_is_str(idv)||!filterv||!yyjson_is_str(msgv)){
+    send_notice(c,"invalid: NEG-OPEN");
+    return;
+  }
+  char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  filter f;
+  if(filter_parse(filterv,&f)){
+    send_closed(c,subid,"invalid: bad filter");
+    free(subid);
+    return;
+  }
+  /* filter JSON text as cache key: slice of the message */
+  const char *fstart=strchr(msg,'{');
+  size_t flen=2;
+  if(fstart){
+    int depth=0,in_str=0,esc=0;
+    for(const char *p=fstart;*p;p++){
+      if(esc){ esc=0; continue; }
+      if(*p=='\\'&&in_str){ esc=1; continue; }
+      if(*p=='"') in_str=!in_str;
+      else if(!in_str&&*p=='{') depth++;
+      else if(!in_str&&*p=='}'&&--depth==0){ flen=p-fstart+1; break; }
+    }
+  }
+  char *fkey=xstrndup(fstart?fstart:"{}",flen);
+  neg_session *session=neg_open(c->relay->store,&f,fkey);
+  free(fkey);
+  filter_free(&f);
+  /* replace previous session with same id */
+  neg_entry **pp=&c->negs;
+  while(*pp){
+    if(!strcmp((*pp)->id,subid)){
+      neg_entry *dead=*pp; *pp=dead->next;
+      neg_close(dead->session); free(dead->id); free(dead);
+      break;
+    }
+    pp=&(*pp)->next;
+  }
+  neg_entry *entry=calloc(1,sizeof(neg_entry));
+  entry->id=subid; entry->session=session;
+  entry->next=c->negs; c->negs=entry;
+  char *initial=xstrndup(yyjson_get_str(msgv),yyjson_get_len(msgv));
+  int err=0;
+  char *reply=neg_reconcile(session,initial,&err);
+  free(initial);
+  if(err){
+    send_closed(c,subid,"invalid: bad negentropy message");
+    return;
+  }
+  if(reply){
+    buf b; buf_init(&b);
+    buf_adds(&b,"[\"NEG-MSG\",\"");
+    buf_json_escape(&b,subid);
+    buf_adds(&b,"\",\"");
+    buf_adds(&b,reply);
+    buf_adds(&b,"\"]");
+    conn_send(c,b.p,b.len);
+    buf_free(&b);
+    free(reply);
+  }
+}
+static void handle_neg_msg(conn *c,yyjson_val *arr){
+  yyjson_val *idv=yyjson_arr_get(arr,1);
+  yyjson_val *msgv=yyjson_arr_get(arr,2);
+  if(!yyjson_is_str(idv)||!yyjson_is_str(msgv)){
+    send_notice(c,"invalid: NEG-MSG");
+    return;
+  }
+  char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  neg_entry *entry=NULL;
+  for(neg_entry *e=c->negs;e;e=e->next)
+    if(!strcmp(e->id,subid)) entry=e;
+  if(!entry){
+    send_closed(c,subid,"invalid: unknown negentropy session");
+    free(subid);
+    return;
+  }
+  char *initial=xstrndup(yyjson_get_str(msgv),yyjson_get_len(msgv));
+  int err=0;
+  char *reply=neg_reconcile(entry->session,initial,&err);
+  free(initial);
+  if(err){
+    send_closed(c,subid,"invalid: bad negentropy message");
+    free(subid);
+    return;
+  }
+  if(reply){
+    buf b; buf_init(&b);
+    buf_adds(&b,"[\"NEG-MSG\",\"");
+    buf_json_escape(&b,subid);
+    buf_adds(&b,"\",\"");
+    buf_adds(&b,reply);
+    buf_adds(&b,"\"]");
+    conn_send(c,b.p,b.len);
+    buf_free(&b);
+    free(reply);
+  }
+  free(subid);
+}
+static void handle_neg_close(conn *c,yyjson_val *arr){
+  yyjson_val *idv=yyjson_arr_get(arr,1);
+  if(!yyjson_is_str(idv)) return;
+  char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  neg_entry **pp=&c->negs;
+  while(*pp){
+    if(!strcmp((*pp)->id,subid)){
+      neg_entry *dead=*pp; *pp=dead->next;
+      neg_close(dead->session); free(dead->id); free(dead);
+      break;
+    }
+    pp=&(*pp)->next;
+  }
+  free(subid);
+}
+
+/* Query stage (query_threads): REQ/COUNT/NEG/CLOSE and
+ * JSON assembly of answers. Runs only when every earlier
+ * message from this conn has completed (sequencer). */
+static void execute_other(conn *c,char *msg,size_t len){
+  yyjson_doc *doc=yyjson_read(msg,len,0);
+  if(!doc){ send_notice(c,"invalid: bad JSON"); return; }
+  yyjson_val *root=yyjson_doc_get_root(doc);
+  if(!yyjson_is_arr(root)||yyjson_arr_size(root)==0){
+    send_notice(c,"invalid: expected array");
+    yyjson_doc_free(doc);
+    return;
+  }
+  yyjson_val *typev=yyjson_arr_get(root,0);
+  if(!yyjson_is_str(typev)){
+    send_notice(c,"invalid: message type");
+    yyjson_doc_free(doc);
+    return;
+  }
+  const char *type=yyjson_get_str(typev);
+  if(!strcmp(type,"REQ")) handle_req(c,root);
+  else if(!strcmp(type,"COUNT")) handle_count(c,root);
+  else if(!strcmp(type,"CLOSE")){
+    yyjson_val *idv=yyjson_arr_get(root,1);
+    if(yyjson_is_str(idv)){
+      char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+      conn_remove_sub(c,subid);
+      free(subid);
+    }
+  }
+  else if(!strcmp(type,"NEG-OPEN")) handle_neg_open(c,root,msg);
+  else if(!strcmp(type,"NEG-MSG")) handle_neg_msg(c,root);
+  else if(!strcmp(type,"NEG-CLOSE")) handle_neg_close(c,root);
+  else send_notice(c,"invalid: unknown message type");
+  yyjson_doc_free(doc);
+}
+void *relay_query_loop(void *arg){
+  nostrc_relay *r=arg;
+  for(;;){
+    pthread_mutex_lock(&r->pipe_mu);
+    while(!r->query_head&&!(r->pipe_shutdown&&r->inflight==0))
+      pthread_cond_wait(&r->query_cond,&r->pipe_mu);
+    if(!r->query_head){ pthread_mutex_unlock(&r->pipe_mu); break; }
+    job *j=r->query_head;
+    r->query_head=j->qnext;
+    if(!r->query_head) r->query_tail=NULL;
+    j->qnext=NULL;
+    pthread_mutex_unlock(&r->pipe_mu);
+    conn *c=j->c;
+    execute_other(c,j->msg,j->len);
+    conn_flush(c);
+    pthread_mutex_lock(&r->pipe_mu);
+    /* unlink from conn pending (it is the head) */
+    if(c->pending_head==j){
+      c->pending_head=j->next;
+      if(!c->pending_head) c->pending_tail=NULL;
+      j->next=NULL;
+    }
+    c->queued--;
+    r->inflight--;
+    jobs_done_locked(r,c,j->seq);
+    pthread_mutex_unlock(&r->pipe_mu);
+    conn_unref(c);
+    job_free(j);
+  }
+  return NULL;
+}
+void relay_pipeline_wake(nostrc_relay *r){
+  pthread_mutex_lock(&r->pipe_mu);
+  r->pipe_shutdown=1;
+  pthread_cond_broadcast(&r->verify_cond);
+  pthread_cond_broadcast(&r->write_cond);
+  pthread_cond_broadcast(&r->query_cond);
+  pthread_mutex_unlock(&r->pipe_mu);
+}

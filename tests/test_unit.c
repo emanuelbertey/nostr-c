@@ -1,0 +1,138 @@
+/* Unit tests: hashes, ws accept, event verify, store,
+ * query, count, negentropy fingerprint round-trip. */
+#include "../src/count.h"
+#include "../src/hex.h"
+#include "../src/neg.h"
+#include "../src/query.h"
+#include "../src/sha1.h"
+#include "../src/sha256.h"
+#include "../src/ws.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int checks=0;
+#define CHECK(cond) do{ checks++; if(!(cond)){ \
+  fprintf(stderr,"FAIL %s:%d %s\n",__FILE__,__LINE__,#cond); \
+  return 1; } }while(0)
+
+static char *read_file(const char *path,size_t *len){
+  FILE *f=fopen(path,"rb");
+  if(!f) return NULL;
+  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
+  char *buf=malloc(n+1);
+  if(fread(buf,1,n,f)!=(size_t)n){ fclose(f); free(buf); return NULL; }
+  fclose(f); buf[n]=0; *len=n;
+  return buf;
+}
+
+static int sink_count=0;
+static void counting_sink(void *ctx,const uint8_t id[32],
+                          const char *raw,size_t rawlen){
+  (void)ctx;(void)id;(void)raw;(void)rawlen;
+  sink_count++;
+}
+
+int main(void){
+  /* SHA-256("abc") */
+  uint8_t hash[32]; char hex[65];
+  sha256("abc",3,hash); hex_encode(hash,32,hex);
+  CHECK(!strcmp(hex,
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  /* SHA-1("abc") */
+  uint8_t h1[20]; char hex1[41];
+  sha1("abc",3,h1); hex_encode(h1,20,hex1);
+  CHECK(!strcmp(hex1,"a9993e364706816aba3e25717850c26c9cd0d89d"));
+  /* RFC 6455 accept example */
+  char accept[64];
+  ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==",accept,sizeof accept);
+  CHECK(!strcmp(accept,"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+  /* Fixture event from the benchmark dataset verifies. */
+  size_t flen;
+  char *fixture=read_file("tests/fixture_event.json",&flen);
+  if(!fixture) fixture=read_file("../tests/fixture_event.json",&flen);
+  CHECK(fixture!=NULL);
+  yyjson_doc *doc=yyjson_read(fixture,flen,0);
+  CHECK(doc!=NULL);
+  event ev;
+  CHECK(event_parse(yyjson_doc_get_root(doc),&ev)==0);
+  CHECK(event_verify(yyjson_doc_get_root(doc),&ev)==0);
+  /* Tampered signature fails. */
+  event bad=ev; bad.sig[0]^=1;
+  CHECK(event_verify(yyjson_doc_get_root(doc),&bad)!=0);
+
+  /* Store round-trip in a temp dir. */
+  char dir[]="/tmp/nostrc-test-XXXXXX";
+  CHECK(mkdtemp(dir)!=NULL);
+  store *s=store_open(dir);
+  CHECK(s!=NULL);
+  CHECK(store_insert(s,&ev,fixture,flen)==INS_INSERTED);
+  CHECK(store_insert(s,&ev,fixture,flen)==INS_DUPLICATE);
+  CHECK(store_count(s)==1);
+  size_t rawlen; char *raw=store_get_raw(s,ev.id,&rawlen);
+  CHECK(raw&&rawlen==flen&&!memcmp(raw,fixture,flen));
+  free(raw);
+
+  /* Query by kind and by tag. */
+  filter f;
+  yyjson_doc *fdoc=yyjson_read("{\"kinds\":[1059],\"limit\":10}",27,0);
+  CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
+  sink_count=0;
+  query_run(s,&f,1,counting_sink,NULL);
+  CHECK(sink_count==1);
+  CHECK(count_run(s,&f,1)==1);
+  filter_free(&f); yyjson_doc_free(fdoc);
+
+  fdoc=yyjson_read("{\"kinds\":[1]}",13,0);
+  CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
+  sink_count=0;
+  query_run(s,&f,1,counting_sink,NULL);
+  CHECK(sink_count==0);
+  CHECK(count_run(s,&f,1)==0);
+  filter_free(&f); yyjson_doc_free(fdoc);
+
+  /* Negentropy: client with the same set gets Skip. */
+  fdoc=yyjson_read("{}",2,0);
+  CHECK(filter_parse(yyjson_doc_get_root(fdoc),&f)==0);
+  neg_session *ns=neg_open(s,&f,"{}");
+  CHECK(ns!=NULL);
+  /* Build the opening message for the same one-event set:
+   * version, bound infinity (0), prefix len 0, mode 1,
+   * fingerprint = sha256(sum_le32 || varint(count))[:16]. */
+  uint8_t data[33];
+  memcpy(data,ev.id,32); data[32]=1;
+  uint8_t fp[32]; sha256(data,33,fp);
+  uint8_t msg[1+1+1+1+16]={0x61,0,0,1};
+  memcpy(msg+4,fp,16);
+  char msg_hex[sizeof(msg)*2+1];
+  hex_encode(msg,sizeof msg,msg_hex);
+  int err=0;
+  char *reply=neg_reconcile(ns,msg_hex,&err);
+  CHECK(!err);
+  CHECK(reply!=NULL);
+  /* reply: 61 00 00 00 (one Skip range to infinity) */
+  CHECK(!strcmp(reply,"61000000"));
+  free(reply);
+  /* Empty-set fingerprint must not match: expect IdList. */
+  uint8_t empty_data[33]={0};
+  sha256(empty_data,33,fp);
+  memcpy(msg+4,fp,16);
+  hex_encode(msg,sizeof msg,msg_hex);
+  neg_session *ns2=neg_open(s,&f,"{}");
+  reply=neg_reconcile(ns2,msg_hex,&err);
+  CHECK(!err&&reply!=NULL);
+  CHECK(strstr(reply,"61000002")!=NULL);
+  free(reply);
+  neg_close(ns); neg_close(ns2);
+  filter_free(&f); yyjson_doc_free(fdoc);
+
+  event_free(&ev);
+  yyjson_doc_free(doc);
+  free(fixture);
+  store_close(s);
+  printf("unit: %d checks passed\n",checks);
+  return 0;
+}

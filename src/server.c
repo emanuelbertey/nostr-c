@@ -1,0 +1,500 @@
+#define _GNU_SOURCE
+/* TCP server: platform net loops (epoll on Linux) accept
+ * and read; pipeline pools verify, write and query.
+ * Connections are data watched by net threads, never a
+ * thread each. HTTP NIP-11 and WebSocket upgrade share
+ * the port. */
+#include "server.h"
+#include "buf.h"
+#include "ws.h"
+#include "../include/nostrc.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static const char *nip11_json=
+  "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
+  "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
+  "\"supported_nips\":[1,9,11,17,24,30,38,40,45,46,58,59,62,65,70,77,78],"
+  "\"limitation\":{\"max_message_length\":262144,"
+  "\"max_subscriptions\":200,\"max_filters\":50,"
+  "\"max_limit\":5000,\"auth_required\":false}}";
+
+void conn_ref(conn *c){ __sync_fetch_and_add(&c->refs,1); }
+static void conn_cleanup(conn *c);
+void conn_unref(conn *c){
+  if(__sync_fetch_and_sub(&c->refs,1)==1) conn_cleanup(c);
+}
+/* Queue this conn for output flushing by its net loop. */
+void conn_mark_dirty(conn *c){
+  nostrc_relay *r=c->relay;
+  int added=0;
+  pthread_mutex_lock(&r->dirty_mu);
+  if(!c->in_dirty&&!c->read_closed&&r->dirty_heads){
+    c->in_dirty=1;
+    conn_ref(c);
+    c->next_dirty=r->dirty_heads[c->net_idx];
+    r->dirty_heads[c->net_idx]=c;
+    added=1;
+  }
+  pthread_mutex_unlock(&r->dirty_mu);
+  /* Wake only on the empty->nonempty transition: waking
+   * per fanout delivery was an eventfd write per message. */
+  if(added&&c->loop) net_wake(c->loop);
+}
+void conn_append_frame(conn *c,int opcode,const char *data,size_t len){
+  unsigned char hdr[10];
+  int hlen=2;
+  hdr[0]=0x80|opcode;
+  if(len<126) hdr[1]=len;
+  else if(len<65536){ hdr[1]=126; hdr[2]=len>>8; hdr[3]=len; hlen=4; }
+  else { hdr[1]=127; for(int i=0;i<8;i++) hdr[2+i]=(len>>(56-8*i))&0xff; hlen=10; }
+  pthread_mutex_lock(&c->write_mu);
+  buf_add(&c->out,hdr,hlen);
+  buf_add(&c->out,data,len);
+  pthread_mutex_unlock(&c->write_mu);
+  conn_mark_dirty(c);
+}
+
+void conn_flush(conn *c){
+  pthread_mutex_lock(&c->write_mu);
+  size_t sent=0;
+  while(sent<c->out.len){
+    ssize_t n=send(c->fd,c->out.p+sent,c->out.len-sent,MSG_DONTWAIT);
+    if(n<0){
+      if(errno==EAGAIN||errno==EWOULDBLOCK) break;
+      c->dead=1; break;
+    }
+    if(n==0) break;
+    sent+=n;
+  }
+  if(sent){
+    memmove(c->out.p,c->out.p+sent,c->out.len-sent);
+    c->out.len-=sent;
+  }
+  pthread_mutex_unlock(&c->write_mu);
+}
+/* write_mu held. Drain c->out; returns bytes left. */
+static size_t drain_out_locked(conn *c){
+  size_t sent=0;
+  while(sent<c->out.len){
+    ssize_t n=send(c->fd,c->out.p+sent,c->out.len-sent,MSG_DONTWAIT);
+    if(n<0){
+      if(errno==EAGAIN||errno==EWOULDBLOCK) break;
+      c->dead=1; break;
+    }
+    if(n==0) break;
+    sent+=n;
+  }
+  if(sent){
+    memmove(c->out.p,c->out.p+sent,c->out.len-sent);
+    c->out.len-=sent;
+  }
+  return c->out.len;
+}
+int conn_writev(conn *c,struct iovec *iov,int niov){
+  pthread_mutex_lock(&c->write_mu);
+  if(c->dead){ pthread_mutex_unlock(&c->write_mu); return -1; }
+  if(c->out.len&&drain_out_locked(c)>0){
+    /* Socket full: keep order by buffering this batch too
+     * (the rare copy path). */
+    for(int i=0;i<niov;i++)
+      buf_add(&c->out,iov[i].iov_base,iov[i].iov_len);
+    if(c->out.len>8*1024*1024) c->dead=1;
+    pthread_mutex_unlock(&c->write_mu);
+    conn_mark_dirty(c);
+    return c->dead?-1:0;
+  }
+  int idx=0;
+  while(idx<niov){
+    if(iov[idx].iov_len==0){ idx++; continue; }
+    struct msghdr msg={0};
+    msg.msg_iov=iov+idx;
+    msg.msg_iovlen=niov-idx;
+    ssize_t n=sendmsg(c->fd,&msg,MSG_DONTWAIT|MSG_NOSIGNAL);
+    if(n<0){
+      if(errno==EINTR) continue;
+      if(errno==EAGAIN||errno==EWOULDBLOCK){
+        for(int i=idx;i<niov;i++)
+          buf_add(&c->out,iov[i].iov_base,iov[i].iov_len);
+        if(c->out.len>8*1024*1024) c->dead=1;
+        break;
+      }
+      c->dead=1; break;
+    }
+    if(n==0) break;
+    size_t adv=(size_t)n;
+    while(idx<niov&&adv){
+      if(adv>=iov[idx].iov_len){ adv-=iov[idx].iov_len; idx++; }
+      else {
+        iov[idx].iov_base=(char*)iov[idx].iov_base+adv;
+        iov[idx].iov_len-=adv; adv=0;
+      }
+    }
+  }
+  int dead=c->dead;
+  int pending=c->out.len>0;
+  pthread_mutex_unlock(&c->write_mu);
+  if(pending) conn_mark_dirty(c);
+  return dead?-1:0;
+}
+void conn_append_parts(conn *c,struct iovec *parts,int nparts){
+  __sync_fetch_and_add(&c->relay->appends,1);
+  size_t len=0;
+  for(int i=0;i<nparts;i++) len+=parts[i].iov_len;
+  unsigned char hdr[10];
+  int hlen=ws_frame_header(hdr,len);
+  pthread_mutex_lock(&c->write_mu);
+  buf_add(&c->out,hdr,hlen);
+  for(int i=0;i<nparts;i++)
+    buf_add(&c->out,parts[i].iov_base,parts[i].iov_len);
+  if(c->out.len>8*1024*1024) c->dead=1; /* slow consumer */
+  int big=c->out.len>65536;
+  pthread_mutex_unlock(&c->write_mu);
+  /* Large REQ answers (time_window ~200 KB) start going
+   * out while the query still builds the rest, instead
+   * of buffering the whole answer then flushing. */
+  if(big) conn_flush(c);
+  else conn_mark_dirty(c);
+}
+/* Append only; the net loop flushes on wakeup, so pipelined
+ * OKs appended by one write task go out together. */
+int conn_send(conn *c,const char *data,size_t len){
+  struct iovec part={(void*)data,len};
+  conn_append_parts(c,&part,1);
+  if(c->out.len>65536) conn_flush(c);
+  return c->dead?-1:0;
+}
+/* Flush pending output of every connection every 2 ms, so
+ * fanout appends are batched into few writes. */
+
+/* ---- net stage ---- */
+typedef struct { nostrc_relay *r; int idx; } net_arg;
+
+static const char *header_value(const char *headers,const char *name,
+                                char *value,size_t vcap){
+  size_t nlen=strlen(name);
+  const char *p=headers;
+  while((p=strcasestr(p,name))!=NULL){
+    if((p==headers||p[-1]=='\n')&&p[nlen]==':'){
+      p+=nlen+1;
+      while(*p==' ') p++;
+      size_t i=0;
+      while(p[i]&&p[i]!='\r'&&p[i]!='\n'&&i<vcap-1){ value[i]=p[i]; i++; }
+      value[i]=0;
+      return value;
+    }
+    p+=nlen;
+  }
+  return NULL;
+}
+static void conn_read_close(conn *c){
+  if(c->read_closed) return;
+  c->read_closed=1;
+  c->dead=1;
+  if(c->loop) net_del(c->loop,c->fd);
+  shutdown(c->fd,SHUT_RDWR);
+  conn_unref(c); /* net ref; jobs may still hold refs */
+}
+static void conn_cleanup(conn *c){
+  nostrc_relay *r=c->relay;
+  relay_conn_closed(c);
+  pthread_mutex_lock(&r->conns_mu);
+  conn **pp=&r->all_conns;
+  while(*pp&&*pp!=c) pp=&(*pp)->next_all;
+  if(*pp) *pp=c->next_all;
+  pthread_mutex_unlock(&r->conns_mu);
+  buf_free(&c->out);
+  buf_free(&c->in);
+  buf_free(&c->parser.frag);
+  close(c->fd);
+  pthread_mutex_destroy(&c->write_mu);
+  free(c);
+}
+/* Returns 0 ok, -1 close. Net thread only. */
+static int conn_process_http(conn *c){
+  char *end=strstr(c->in.p,"\r\n\r\n");
+  if(!end){
+    if(c->in.len>65536) return -1;
+    return 0;
+  }
+  size_t hlen=(end+4)-c->in.p;
+  char saved=c->in.p[hlen-2];
+  c->in.p[hlen-2]=0;
+  char upgrade[128],key[256];
+  const char *up=header_value(c->in.p,"Upgrade",upgrade,sizeof upgrade);
+  int is_ws=up&&strcasestr(up,"websocket")&&
+            header_value(c->in.p,"Sec-WebSocket-Key",key,sizeof key);
+  c->in.p[hlen-2]=saved;
+  if(is_ws){
+    char accept[64];
+    ws_accept_key(key,accept,sizeof accept);
+    char reply[512];
+    int n=snprintf(reply,sizeof reply,
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Accept: %s\r\n\r\n",accept);
+    pthread_mutex_lock(&c->write_mu);
+    /* handshake reply goes before any framed output */
+    buf_add(&c->out,reply,n);
+    pthread_mutex_unlock(&c->write_mu);
+    conn_mark_dirty(c);
+    c->state=1;
+  } else {
+    char reply[2048];
+    int n=snprintf(reply,sizeof reply,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+      strlen(nip11_json),nip11_json);
+    pthread_mutex_lock(&c->write_mu);
+    buf_add(&c->out,reply,n);
+    pthread_mutex_unlock(&c->write_mu);
+    c->state=2;
+    c->close_after_flush=1;
+    conn_mark_dirty(c);
+  }
+  memmove(c->in.p,c->in.p+hlen,c->in.len-hlen);
+  c->in.len-=hlen;
+  return 0;
+}
+static int conn_process_ws(conn *c){
+  for(;;){
+    char *msg=NULL; size_t len=0; int opcode=0;
+    int rc=ws_parse_next(&c->parser,&c->in,&msg,&len,&opcode);
+    if(rc==0) return 0;
+    if(rc<0) return -1;
+    if(rc==2){ /* ping -> pong */
+      conn_append_frame(c,10,msg,len);
+      free(msg);
+      continue;
+    }
+    relay_submit(c,msg,len);
+    /* Backpressure: stop reading a conn whose pipeline
+     * queue grows past the cap; net loop resumes it. */
+    if(c->queued>8192&&!c->read_paused){
+      c->read_paused=1;
+      net_mod(c->loop,c->fd,c,0,1);
+      return 0;
+    }
+  }
+}
+static void conn_readable(conn *c){
+  char chunk[65536];
+  size_t budget=1<<20;
+  while(budget){
+    ssize_t n=recv(c->fd,chunk,sizeof chunk,0);
+    if(n<0){
+      if(errno==EINTR) continue;
+      if(errno==EAGAIN||errno==EWOULDBLOCK) return;
+      conn_read_close(c); return;
+    }
+    if(n==0){ conn_read_close(c); return; }
+    budget-=(size_t)n>budget?budget:(size_t)n;
+    buf_add(&c->in,chunk,n);
+    buf_addc(&c->in,0); c->in.len--; /* keep NUL for strstr */
+    int rc=c->state==0?conn_process_http(c):0;
+    if(rc==0&&c->state==1) rc=conn_process_ws(c);
+    if(rc<0){ conn_read_close(c); return; }
+    if(c->read_paused) return;
+    if((size_t)n<sizeof chunk) return;
+  }
+}
+static void flush_dirty(nostrc_relay *r,net_loop *loop,int idx){
+  for(;;){
+    pthread_mutex_lock(&r->dirty_mu);
+    conn *c=r->dirty_heads[idx];
+    if(c){
+      r->dirty_heads[idx]=c->next_dirty;
+      c->in_dirty=0; c->next_dirty=NULL;
+    }
+    pthread_mutex_unlock(&r->dirty_mu);
+    if(!c) return;
+    if(!c->read_closed){
+      conn_flush(c);
+      if(c->out.len>0){
+        net_mod(loop,c->fd,c,!c->read_paused,1);
+        /* EPOLLOUT (level-triggered) retries the flush */
+      } else {
+        net_mod(loop,c->fd,c,!c->read_paused,0);
+        if(c->close_after_flush) conn_read_close(c);
+      }
+    }
+    conn_unref(c);
+  }
+}
+static void accept_all(nostrc_relay *r,net_loop *loop,int listen_fd,int idx){
+  for(;;){
+    int fd=accept4(listen_fd,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);
+    if(fd<0) return;
+    net_set_nonblocking(fd);
+    int sndbuf=1<<20;
+    setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&sndbuf,sizeof sndbuf);
+    conn *c=calloc(1,sizeof(conn));
+    c->fd=fd; c->relay=r; c->loop=loop; c->net_idx=idx; c->refs=1;
+    pthread_mutex_init(&c->write_mu,NULL);
+    buf_init(&c->out); buf_init(&c->in); buf_init(&c->parser.frag);
+    pthread_mutex_lock(&r->conns_mu);
+    c->next_all=r->all_conns; r->all_conns=c;
+    pthread_mutex_unlock(&r->conns_mu);
+    if(net_add(loop,fd,c,0)) conn_read_close(c);
+  }
+}
+static void *net_thread(void *arg){
+  net_arg *a=arg;
+  nostrc_relay *r=a->r;
+  net_loop *loop=r->loops[a->idx];
+  int listen_fd=r->listen_fds[a->idx];
+  net_event events[256];
+  while(r->running){
+    int n=net_wait(loop,events,256,2);
+    for(int i=0;i<n;i++){
+      conn *c=events[i].udata;
+      if(!c) continue;
+      if(c==(conn*)r){ accept_all(r,loop,listen_fd,a->idx); continue; }
+      if(c->read_closed) continue;
+      if(events[i].flags&NET_READABLE&&!c->read_paused)
+        conn_readable(c);
+      if(!c->read_closed&&(events[i].flags&NET_WRITABLE))
+        conn_mark_dirty(c);
+      if(!c->read_closed&&(events[i].flags&NET_ERROR))
+        conn_read_close(c);
+    }
+    flush_dirty(r,loop,a->idx);
+    /* resume backpressured conns whose queue drained */
+    pthread_mutex_lock(&r->conns_mu);
+    for(conn *c=r->all_conns;c;c=c->next_all){
+      if(c->loop==loop&&c->read_paused&&!c->read_closed&&
+         c->queued<1024){
+        c->read_paused=0;
+        net_mod(loop,c->fd,c,1,c->out.len>0);
+      }
+    }
+    pthread_mutex_unlock(&r->conns_mu);
+  }
+  return NULL;
+}
+
+static int make_listen(int port){
+  int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+  if(fd<0) return -1;
+  int one=1;
+  setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+#ifdef SO_REUSEPORT
+  setsockopt(fd,SOL_SOCKET,SO_REUSEPORT,&one,sizeof one);
+#endif
+  struct sockaddr_in addr={0};
+  addr.sin_family=AF_INET;
+  addr.sin_addr.s_addr=htonl(INADDR_ANY);
+  addr.sin_port=htons(port);
+  if(bind(fd,(struct sockaddr*)&addr,sizeof addr)||listen(fd,1024)){
+    perror("bind/listen");
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+nostrc_relay *nostrc_open_config(const char *data_dir,int port,
+                                 const nostrc_threads *threads){
+  signal(SIGPIPE,SIG_IGN);
+  nostrc_relay *r=calloc(1,sizeof(nostrc_relay));
+  r->port=port;
+  config_defaults(&r->threads);
+  if(threads){
+    if(threads->net_threads>0) r->threads.net_threads=threads->net_threads;
+    if(threads->verify_threads>0) r->threads.verify_threads=threads->verify_threads;
+    if(threads->write_threads>0) r->threads.write_threads=threads->write_threads;
+    if(threads->query_threads>0) r->threads.query_threads=threads->query_threads;
+  }
+  config_clamp(&r->threads);
+  pthread_mutex_init(&r->subs_mu,NULL);
+  pthread_mutex_init(&r->conns_mu,NULL);
+  pthread_mutex_init(&r->dirty_mu,NULL);
+  pthread_mutex_init(&r->pipe_mu,NULL);
+  pthread_cond_init(&r->verify_cond,NULL);
+  pthread_cond_init(&r->write_cond,NULL);
+  pthread_cond_init(&r->query_cond,NULL);
+  r->store=store_open(data_dir);
+  if(!r->store){ free(r); return NULL; }
+  int nn=r->threads.net_threads;
+  r->dirty_heads=calloc(nn,sizeof(conn*));
+  r->loops=calloc(nn,sizeof(net_loop*));
+  r->listen_fds=calloc(nn,sizeof(int));
+  for(int i=0;i<nn;i++){
+    r->loops[i]=net_loop_new();
+    r->listen_fds[i]=make_listen(port);
+    if(!r->loops[i]||r->listen_fds[i]<0){
+      store_close(r->store); free(r);
+      return NULL;
+    }
+    /* relay pointer as udata marks the listen socket */
+    net_add(r->loops[i],r->listen_fds[i],r,0);
+  }
+  r->running=1;
+  return r;
+}
+nostrc_relay *nostrc_open(const char *data_dir,int port){
+  return nostrc_open_config(data_dir,port,NULL);
+}
+void nostrc_threads_used(nostrc_relay *r,nostrc_threads *out){
+  *out=r->threads;
+}
+
+int nostrc_serve(nostrc_relay *r){
+  r->running=1;
+  int nn=r->threads.net_threads;
+  int nv=r->threads.verify_threads;
+  int nw=r->threads.write_threads;
+  int nq=r->threads.query_threads;
+  r->net_tids=calloc(nn,sizeof(pthread_t));
+  r->verify_tids=calloc(nv,sizeof(pthread_t));
+  r->write_tids=calloc(nw,sizeof(pthread_t));
+  r->query_tids=calloc(nq,sizeof(pthread_t));
+  net_arg *args=calloc(nn,sizeof(net_arg));
+  for(int i=0;i<nv;i++) pthread_create(&r->verify_tids[i],NULL,relay_verify_loop,r);
+  for(int i=0;i<nw;i++) pthread_create(&r->write_tids[i],NULL,relay_write_loop,r);
+  for(int i=0;i<nq;i++) pthread_create(&r->query_tids[i],NULL,relay_query_loop,r);
+  for(int i=0;i<nn;i++){
+    args[i].r=r; args[i].idx=i;
+    pthread_create(&r->net_tids[i],NULL,net_thread,&args[i]);
+  }
+  for(int i=0;i<nn;i++) pthread_join(r->net_tids[i],NULL);
+  relay_pipeline_wake(r);
+  for(int i=0;i<nv;i++) pthread_join(r->verify_tids[i],NULL);
+  for(int i=0;i<nw;i++) pthread_join(r->write_tids[i],NULL);
+  for(int i=0;i<nq;i++) pthread_join(r->query_tids[i],NULL);
+  free(args);
+  return 0;
+}
+
+void nostrc_stop(nostrc_relay *r){
+  r->running=0;
+  for(int i=0;i<r->threads.net_threads;i++){
+    if(r->loops[i]) net_wake(r->loops[i]);
+    if(r->listen_fds[i]>=0) shutdown(r->listen_fds[i],SHUT_RDWR);
+  }
+}
+void nostrc_close(nostrc_relay *r){
+  if(!r) return;
+  for(int i=0;i<r->threads.net_threads;i++){
+    if(r->listen_fds[i]>=0) close(r->listen_fds[i]);
+    net_loop_free(r->loops[i]);
+  }
+  free(r->loops); free(r->listen_fds); free(r->dirty_heads);
+  free(r->net_tids); free(r->verify_tids);
+  free(r->write_tids); free(r->query_tids);
+  store_close(r->store);
+  free(r);
+}
+long nostrc_event_count(nostrc_relay *r){
+  return store_count(r->store);
+}
