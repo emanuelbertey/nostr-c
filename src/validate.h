@@ -7,7 +7,12 @@
  * NIP-18 (6/16/q), NIP-25 (7/17), NIP-30 (emoji/30030),
  * NIP-31 (alt), NIP-36 (content-warning), NIP-38 (30315),
  * NIP-39 (10011), NIP-46 (24133), NIP-58 (8/10008/30008/
- * 30009), NIP-59 (13/1059/21059).
+ * 30009), NIP-59 (13/1059/21059), plus validate2.c
+ * (NIP-32/34/35/37/51/52) and validate3.c
+ * (NIP-54/56/64/72) for their kinds.
  * 0 ok, -1 invalid; *reason gets a static message. */
 int validate_kinds(const event *ev, const char **reason);
+/* Second/third groups: 0 ok, -1 invalid, 1 not handled. */
+int validate_kinds2(const event *ev, const char **reason);
+int validate_kinds3(const event *ev, const char **reason);
 #endif

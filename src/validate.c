@@ -129,6 +129,23 @@ static int is_nip44_payload(const char *content){
 /* ---- generic tags ---- */
 static int validate_generic_tags(const event *ev,const char **reason){
   int n_subject=0,n_alt=0,n_cw=0;
+  /* NIP-32 namespaces on any kind: when L tags declare
+   * namespaces, every l tag must name one of them; with
+   * no L tag the namespace is implicitly "ugc". */
+  int has_L=count_tag(ev,"L")>0;
+  for(int i=0;i<ev->ntags;i++){
+    const tagv *t=&ev->tags[i];
+    if(!strcmp(t->name,"L")&&!t->value[0])
+      FAIL("invalid: label namespace is empty (NIP-32)");
+    if(strcmp(t->name,"l")||!has_L) continue;
+    int declared=0;
+    for(int j=0;j<ev->ntags;j++)
+      if(!strcmp(ev->tags[j].name,"L")&&t->extra[0]&&
+         !strcmp(ev->tags[j].value,t->extra)) declared=1;
+    if(!declared)
+      FAIL("invalid: label namespace not declared by an "
+           "L tag (NIP-32)");
+  }
   for(int i=0;i<ev->ntags;i++){
     const tagv *t=&ev->tags[i];
     if(!strcmp(t->name,"emoji")){
@@ -568,7 +585,11 @@ int validate_kinds(const event *ev,const char **reason){
       FAIL("invalid: status with more than one link tag (NIP-38)");
     return 0;
   }
-  default:
-    return 0;
+  default: {
+    int r=validate_kinds2(ev,reason);
+    if(r!=1) return r;
+    r=validate_kinds3(ev,reason);
+    return r==1?0:r;
+  }
   }
 }
