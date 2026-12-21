@@ -7,6 +7,8 @@
 typedef struct {
   char *name;   /* first element of the tag */
   char *value;  /* second element, or "" */
+  char *extra;  /* third element, or "" (e.g. NIP-65
+                 * read/write marker, NIP-66 timeout scope) */
 } tagv;
 
 typedef struct {
@@ -36,6 +38,10 @@ int event_verify(yyjson_val *obj, const event *ev);
 int event_check_id(yyjson_val *obj, const event *ev);
 int event_verify_sig(const event *ev);
 const char *event_tag_value(const event *ev, const char *name);
+/* NIP-65 (kind 10002) and NIP-66 (kinds 10166, 30166)
+ * tag validation. Other kinds pass. 0 ok, -1 invalid;
+ * *reason gets a static message when invalid. */
+int event_validate_relay_kinds(const event *ev,const char **reason);
 int event_is_ephemeral(int kind);
 int event_is_replaceable(int kind);
 int event_is_addressable(int kind);

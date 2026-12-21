@@ -28,7 +28,7 @@
 static const char *nip11_json=
   "{\"name\":\"nostr+c\",\"description\":\"minimal Nostr relay in C\","
   "\"software\":\"nostr+c\",\"version\":\"0.1.0\","
-  "\"supported_nips\":[1,9,11,17,24,30,38,40,45,46,58,59,62,65,70,77,78],"
+  "\"supported_nips\":[1,9,11,17,24,30,38,40,45,46,58,59,62,65,66,70,77,78],"
   "\"limitation\":{\"max_message_length\":262144,"
   "\"max_subscriptions\":200,\"max_filters\":50,"
   "\"max_limit\":5000,\"auth_required\":false}}";
@@ -63,6 +63,32 @@ static void conn_net_mod(conn *c,int want_read,int want_write){
   c->net_want_read=want_read; c->net_want_write=want_write;
   net_mod(c->loop,c->fd,c,want_read,want_write);
 }
+/* Pending output is out[out_off..len). The offset avoids
+ * memmoving the unsent tail on every partial send: with a
+ * slow subscriber that tail is large, and fanout appends
+ * paid a copy of it per delivery. Compaction happens once
+ * when appending needs the room. write_mu held. */
+static size_t out_pending_locked(conn *c){
+  return c->out.len-c->out_off;
+}
+size_t conn_out_pending(conn *c){
+  pthread_mutex_lock(&c->write_mu);
+  size_t n=out_pending_locked(c);
+  pthread_mutex_unlock(&c->write_mu);
+  return n;
+}
+static void out_compact_locked(conn *c,size_t need){
+  if(!c->out_off) return;
+  if(c->out_off==c->out.len){ c->out.len=0; c->out_off=0; return; }
+  if(c->out.len+need<=c->out.cap&&c->out_off<65536) return;
+  memmove(c->out.p,c->out.p+c->out_off,out_pending_locked(c));
+  c->out.len-=c->out_off;
+  c->out_off=0;
+}
+static void out_add_locked(conn *c,const void *data,size_t len){
+  out_compact_locked(c,len);
+  buf_add(&c->out,data,len);
+}
 void conn_append_frame(conn *c,int opcode,const char *data,size_t len){
   unsigned char hdr[10];
   int hlen=2;
@@ -71,60 +97,88 @@ void conn_append_frame(conn *c,int opcode,const char *data,size_t len){
   else if(len<65536){ hdr[1]=126; hdr[2]=len>>8; hdr[3]=len; hlen=4; }
   else { hdr[1]=127; for(int i=0;i<8;i++) hdr[2+i]=(len>>(56-8*i))&0xff; hlen=10; }
   pthread_mutex_lock(&c->write_mu);
+  out_compact_locked(c,hlen+len);
+  buf_reserve(&c->out,hlen+len);
   buf_add(&c->out,hdr,hlen);
   buf_add(&c->out,data,len);
   pthread_mutex_unlock(&c->write_mu);
   conn_mark_dirty(c);
 }
 
-void conn_flush(conn *c){
+/* Flush pending output without holding write_mu across
+ * send: swap the pending buffer out under write_mu, send
+ * from the spare, and prepend any unsent remainder.
+ * Holding write_mu across send made every fanout append
+ * queue behind the net thread's send (and vice versa):
+ * measured flush 42 us and append 18 us of wall time per
+ * delivery in fanout, mostly lock wait. flush_mu keeps
+ * one flusher per conn so frame order is preserved;
+ * appends during a send land in the fresh out buffer and
+ * go after the remainder. Returns bytes left pending. */
+static size_t flush_out(conn *c){
   pthread_mutex_lock(&c->write_mu);
-  size_t sent=0;
-  while(sent<c->out.len){
-    ssize_t n=send(c->fd,c->out.p+sent,(int)(c->out.len-sent),MSG_DONTWAIT);
-    if(n<0){
-      if(sock_would_block()) break;
-      c->dead=1; break;
-    }
-    if(n==0) break;
-    sent+=n;
+  if(out_pending_locked(c)==0){
+    pthread_mutex_unlock(&c->write_mu);
+    return 0;
   }
-  if(sent){
-    memmove(c->out.p,c->out.p+sent,c->out.len-sent);
-    c->out.len-=sent;
-  }
+  /* Move pending bytes to spare (compacting the offset). */
+  buf tmp=c->spare;
+  c->spare=c->out;
+  c->out=tmp;
+  c->out.len=0;
+  size_t off=c->out_off;
+  c->out_off=0;
   pthread_mutex_unlock(&c->write_mu);
-}
-/* write_mu held. Drain c->out; returns bytes left. */
-static size_t drain_out_locked(conn *c){
-  size_t sent=0;
-  while(sent<c->out.len){
-    ssize_t n=send(c->fd,c->out.p+sent,(int)(c->out.len-sent),MSG_DONTWAIT);
+  size_t sent=off;
+  while(sent<c->spare.len){
+    ssize_t n=send(c->fd,c->spare.p+sent,
+                   (int)(c->spare.len-sent),MSG_DONTWAIT);
     if(n<0){
       if(sock_would_block()) break;
+      if(sock_interrupted()) continue;
       c->dead=1; break;
     }
     if(n==0) break;
-    sent+=n;
+    sent+=(size_t)n;
   }
-  if(sent){
-    memmove(c->out.p,c->out.p+sent,c->out.len-sent);
-    c->out.len-=sent;
+  size_t left=c->spare.len-sent;
+  if(left){
+    pthread_mutex_lock(&c->write_mu);
+    /* Prepend remainder before anything appended since. */
+    out_compact_locked(c,left);
+    buf_reserve(&c->out,left);
+    memmove(c->out.p+left,c->out.p,c->out.len);
+    memcpy(c->out.p,c->spare.p+sent,left);
+    c->out.len+=left;
+    pthread_mutex_unlock(&c->write_mu);
   }
-  return c->out.len;
+  c->spare.len=0;
+  return conn_out_pending(c);
+}
+void conn_flush(conn *c){
+  pthread_mutex_lock(&c->flush_mu);
+  flush_out(c);
+  pthread_mutex_unlock(&c->flush_mu);
 }
 int conn_writev(conn *c,struct iovec *iov,int niov){
-  pthread_mutex_lock(&c->write_mu);
-  if(c->dead){ pthread_mutex_unlock(&c->write_mu); return -1; }
-  if(c->out.len&&drain_out_locked(c)>0){
+  pthread_mutex_lock(&c->flush_mu);
+  if(c->dead){ pthread_mutex_unlock(&c->flush_mu); return -1; }
+  if(flush_out(c)>0){
     /* Socket full: keep order by buffering this batch too
      * (the rare copy path). */
+    size_t total=0;
+    for(int i=0;i<niov;i++) total+=iov[i].iov_len;
+    pthread_mutex_lock(&c->write_mu);
+    out_compact_locked(c,total);
+    buf_reserve(&c->out,total);
     for(int i=0;i<niov;i++)
       buf_add(&c->out,iov[i].iov_base,iov[i].iov_len);
-    if(c->out.len>8*1024*1024) c->dead=1;
+    if(out_pending_locked(c)>8*1024*1024) c->dead=1;
+    int dead=c->dead;
     pthread_mutex_unlock(&c->write_mu);
+    pthread_mutex_unlock(&c->flush_mu);
     conn_mark_dirty(c);
-    return c->dead?-1:0;
+    return dead?-1:0;
   }
   int idx=0;
   while(idx<niov){
@@ -133,9 +187,15 @@ int conn_writev(conn *c,struct iovec *iov,int niov){
     if(n<0){
       if(sock_interrupted()) continue;
       if(sock_would_block()){
+        size_t total=0;
+        for(int i=idx;i<niov;i++) total+=iov[i].iov_len;
+        pthread_mutex_lock(&c->write_mu);
+        out_compact_locked(c,total);
+        buf_reserve(&c->out,total);
         for(int i=idx;i<niov;i++)
           buf_add(&c->out,iov[i].iov_base,iov[i].iov_len);
-        if(c->out.len>8*1024*1024) c->dead=1;
+        if(out_pending_locked(c)>8*1024*1024) c->dead=1;
+        pthread_mutex_unlock(&c->write_mu);
         break;
       }
       c->dead=1; break;
@@ -151,40 +211,48 @@ int conn_writev(conn *c,struct iovec *iov,int niov){
     }
   }
   int dead=c->dead;
-  int pending=c->out.len>0;
-  pthread_mutex_unlock(&c->write_mu);
+  int pending=conn_out_pending(c)>0;
+  pthread_mutex_unlock(&c->flush_mu);
   if(pending) conn_mark_dirty(c);
   return dead?-1:0;
 }
-void conn_append_parts(conn *c,struct iovec *parts,int nparts){
+void conn_append_parts_ex(conn *c,struct iovec *parts,int nparts,
+                          int flush_big){
   __sync_fetch_and_add(&c->relay->appends,1);
   size_t len=0;
   for(int i=0;i<nparts;i++) len+=parts[i].iov_len;
   unsigned char hdr[10];
   int hlen=ws_frame_header(hdr,len);
   pthread_mutex_lock(&c->write_mu);
+  out_compact_locked(c,hlen+len);
+  buf_reserve(&c->out,hlen+len);
   buf_add(&c->out,hdr,hlen);
   for(int i=0;i<nparts;i++)
     buf_add(&c->out,parts[i].iov_base,parts[i].iov_len);
-  if(c->out.len>8*1024*1024) c->dead=1; /* slow consumer */
-  int big=c->out.len>65536;
+  if(out_pending_locked(c)>8*1024*1024) c->dead=1; /* slow consumer */
+  int big=out_pending_locked(c)>65536;
   pthread_mutex_unlock(&c->write_mu);
   /* Large REQ answers (time_window ~200 KB) start going
    * out while the query still builds the rest, instead
-   * of buffering the whole answer then flushing. */
-  if(big) conn_flush(c);
+   * of buffering the whole answer then flushing. Fanout
+   * must not flush here: the write thread would pay a
+   * send (and, for a slow subscriber, a scan of its
+   * whole backlog) per delivery, serializing every
+   * other delivery behind it. The net loop flushes
+   * dirty conns on wakeup. */
+  if(flush_big==2||(flush_big&&big)) conn_flush(c);
   else conn_mark_dirty(c);
+}
+void conn_append_parts(conn *c,struct iovec *parts,int nparts){
+  conn_append_parts_ex(c,parts,nparts,1);
 }
 /* Append only; the net loop flushes on wakeup, so pipelined
  * OKs appended by one write task go out together. */
 int conn_send(conn *c,const char *data,size_t len){
   struct iovec part={(void*)data,len};
   conn_append_parts(c,&part,1);
-  if(c->out.len>65536) conn_flush(c);
   return c->dead?-1:0;
 }
-/* Flush pending output of every connection every 2 ms, so
- * fanout appends are batched into few writes. */
 
 /* ---- net stage ---- */
 typedef struct { nostrc_relay *r; int idx; } net_arg;
@@ -227,6 +295,7 @@ static void conn_cleanup(conn *c){
   if(*pp) *pp=c->next_all;
   pthread_mutex_unlock(&r->conns_mu);
   buf_free(&c->out);
+  buf_free(&c->spare);
   buf_free(&c->in);
   buf_free(&c->parser.frag);
   sock_close(c->fd);
@@ -258,7 +327,7 @@ static int conn_process_http(conn *c){
       "Sec-WebSocket-Accept: %s\r\n\r\n",accept);
     pthread_mutex_lock(&c->write_mu);
     /* handshake reply goes before any framed output */
-    buf_add(&c->out,reply,n);
+    out_add_locked(c,reply,n);
     pthread_mutex_unlock(&c->write_mu);
     conn_mark_dirty(c);
     c->state=1;
@@ -270,7 +339,7 @@ static int conn_process_http(conn *c){
       "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
       strlen(nip11_json),nip11_json);
     pthread_mutex_lock(&c->write_mu);
-    buf_add(&c->out,reply,n);
+    out_add_locked(c,reply,n);
     pthread_mutex_unlock(&c->write_mu);
     c->state=2;
     c->close_after_flush=1;
@@ -335,7 +404,7 @@ static void flush_dirty(nostrc_relay *r,net_loop *loop,int idx){
     if(!c) return;
     if(!c->read_closed){
       conn_flush(c);
-      if(c->out.len>0){
+      if(conn_out_pending(c)>0){
         conn_net_mod(c,!c->read_paused,1);
         /* EPOLLOUT (level-triggered) retries the flush */
       } else {
@@ -361,7 +430,8 @@ static void accept_all(nostrc_relay *r,net_loop *loop,int listen_fd,int idx){
     c->fd=fd; c->relay=r; c->loop=loop; c->net_idx=idx; c->refs=1;
     c->net_want_read=1; c->net_want_write=0;
     pthread_mutex_init(&c->write_mu,NULL);
-    buf_init(&c->out); buf_init(&c->in); buf_init(&c->parser.frag);
+    pthread_mutex_init(&c->flush_mu,NULL);
+    buf_init(&c->out); buf_init(&c->spare); buf_init(&c->in); buf_init(&c->parser.frag);
     pthread_mutex_lock(&r->conns_mu);
     c->next_all=r->all_conns; r->all_conns=c;
     pthread_mutex_unlock(&r->conns_mu);
@@ -402,7 +472,7 @@ static void *net_thread(void *arg){
            c->queued<1024){
           c->read_paused=0;
           __sync_fetch_and_sub(&r->paused_count,1);
-          conn_net_mod(c,1,c->out.len>0);
+          conn_net_mod(c,1,conn_out_pending(c)>0);
         }
       }
       pthread_mutex_unlock(&r->conns_mu);
@@ -445,12 +515,20 @@ nostrc_relay *nostrc_open_config(const char *data_dir,int port,
     if(threads->verify_threads>0) r->threads.verify_threads=threads->verify_threads;
     if(threads->write_threads>0) r->threads.write_threads=threads->write_threads;
     if(threads->query_threads>0) r->threads.query_threads=threads->query_threads;
+    if(threads->fanout_threads>0) r->threads.fanout_threads=threads->fanout_threads;
   }
   config_clamp(&r->threads);
+  r->fanout_n=r->threads.fanout_threads;
+  r->fanout_cond=calloc(r->fanout_n,sizeof(pthread_cond_t));
+  r->fanout_head=calloc(r->fanout_n,sizeof(fanout_task*));
+  r->fanout_tail=calloc(r->fanout_n,sizeof(fanout_task*));
+  for(int i=0;i<r->fanout_n;i++)
+    pthread_cond_init(&r->fanout_cond[i],NULL);
   pthread_mutex_init(&r->subs_mu,NULL);
   pthread_mutex_init(&r->conns_mu,NULL);
   pthread_mutex_init(&r->dirty_mu,NULL);
   pthread_mutex_init(&r->pipe_mu,NULL);
+  pthread_mutex_init(&r->fanout_mu,NULL);
   pthread_cond_init(&r->verify_cond,NULL);
   pthread_cond_init(&r->write_cond,NULL);
   pthread_cond_init(&r->query_cond,NULL);
@@ -490,10 +568,15 @@ int nostrc_serve(nostrc_relay *r){
   r->verify_tids=calloc(nv,sizeof(pthread_t));
   r->write_tids=calloc(nw,sizeof(pthread_t));
   r->query_tids=calloc(nq,sizeof(pthread_t));
+  r->fanout_tids=calloc(r->fanout_n,sizeof(pthread_t));
   net_arg *args=calloc(nn,sizeof(net_arg));
   for(int i=0;i<nv;i++) pthread_create(&r->verify_tids[i],NULL,relay_verify_loop,r);
   for(int i=0;i<nw;i++) pthread_create(&r->write_tids[i],NULL,relay_write_loop,r);
   for(int i=0;i<nq;i++) pthread_create(&r->query_tids[i],NULL,relay_query_loop,r);
+  fanout_arg *fargs=calloc(r->fanout_n,sizeof(fanout_arg));
+  for(int i=0;i<r->fanout_n;i++){ fargs[i].r=r; fargs[i].idx=i; }
+  for(int i=0;i<r->fanout_n;i++)
+    pthread_create(&r->fanout_tids[i],NULL,relay_fanout_loop,&fargs[i]);
   for(int i=0;i<nn;i++){
     args[i].r=r; args[i].idx=i;
     pthread_create(&r->net_tids[i],NULL,net_thread,&args[i]);
@@ -503,6 +586,9 @@ int nostrc_serve(nostrc_relay *r){
   for(int i=0;i<nv;i++) pthread_join(r->verify_tids[i],NULL);
   for(int i=0;i<nw;i++) pthread_join(r->write_tids[i],NULL);
   for(int i=0;i<nq;i++) pthread_join(r->query_tids[i],NULL);
+  relay_pipeline_wake(r);
+  for(int i=0;i<r->fanout_n;i++) pthread_join(r->fanout_tids[i],NULL);
+  free(fargs);
   free(args);
   return 0;
 }
@@ -522,7 +608,8 @@ void nostrc_close(nostrc_relay *r){
   }
   free(r->loops); free(r->listen_fds); free(r->dirty_heads);
   free(r->net_tids); free(r->verify_tids);
-  free(r->write_tids); free(r->query_tids);
+  free(r->write_tids); free(r->query_tids); free(r->fanout_tids);
+  free(r->fanout_cond); free(r->fanout_head); free(r->fanout_tail);
   store_close(r->store);
   free(r);
 }

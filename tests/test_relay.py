@@ -123,8 +123,8 @@ def main():
             except Exception:
                 time.sleep(0.05)
         check(info['supported_nips'] ==
-              [1,9,11,17,24,30,38,40,45,46,58,59,62,65,70,77,78],
-              'NIP-11 declares the 17 NIPs')
+              [1,9,11,17,24,30,38,40,45,46,58,59,62,65,66,70,77,78],
+              'NIP-11 declares the 18 NIPs')
         ws = WS(port)
         e1 = make_event(1, 'hola', [['t', 'bitcoin']])
         ws.send(['EVENT', e1])
@@ -194,6 +194,57 @@ def main():
         check(r[2] is True, 'deletion OK')
         ws.send(['COUNT', 'c4', {'ids': [e1['id']]}])
         r = ws.recv(); check(r[2]['count'] == 0, 'deleted event gone')
+        # NIP-65 relay list: valid, replaceable, markers kept
+        rl1 = make_event(10002, '', [['r', 'wss://relay.example.com'],
+                                     ['r', 'wss://read.example.com', 'read'],
+                                     ['r', 'wss://write.example.com', 'write']],
+                         created=e1['created_at'] + 40)
+        ws.send(['EVENT', rl1]); r = ws.recv()
+        check(r[2] is True, 'NIP-65 relay list OK')
+        rl2 = make_event(10002, '', [['r', 'wss://other.example.com']],
+                         created=e1['created_at'] + 50)
+        ws.send(['EVENT', rl2]); ws.recv()
+        ws.send(['COUNT', 'c65', {'kinds': [10002]}])
+        r = ws.recv(); check(r[2]['count'] == 1,
+                             'NIP-65 replaceable keeps one')
+        rl_bad = make_event(10002, '',
+                            [['r', 'wss://relay.example.com', 'both']],
+                            created=e1['created_at'] + 60)
+        ws.send(['EVENT', rl_bad]); r = ws.recv()
+        check(r[2] is False, 'NIP-65 bad marker rejected')
+        # NIP-66 monitor announcement + discovery
+        mon = make_event(10166, '', [['frequency', '3600'],
+                                     ['timeout', '5000', 'open'],
+                                     ['c', 'open'], ['c', 'nip11']],
+                         created=e1['created_at'] + 40)
+        ws.send(['EVENT', mon]); r = ws.recv()
+        check(r[2] is True, 'NIP-66 monitor announcement OK')
+        disc1 = make_event(30166, '{}',
+                           [['d', 'wss://relay.example.com'],
+                            ['rtt-open', '120'], ['n', 'clearnet'],
+                            ['N', '65'], ['N', '66'], ['R', '!auth']],
+                           created=e1['created_at'] + 40)
+        ws.send(['EVENT', disc1]); r = ws.recv()
+        check(r[2] is True, 'NIP-66 discovery OK')
+        disc2 = make_event(30166, '{}',
+                           [['d', 'wss://relay.example.com'],
+                            ['rtt-open', '90'], ['n', 'clearnet']],
+                           created=e1['created_at'] + 50)
+        ws.send(['EVENT', disc2]); ws.recv()
+        ws.send(['REQ', 'd66', {'kinds': [30166],
+                                '#d': ['wss://relay.example.com']}])
+        got = []
+        while True:
+            r = ws.recv()
+            if r[0] == 'EOSE': break
+            got.append(r[2]['id'])
+        check(got == [disc2['id']],
+              'NIP-66 addressable keeps newest per relay')
+        ws.send(['CLOSE', 'd66'])
+        disc_bad = make_event(30166, '', [['n', 'clearnet']],
+                              created=e1['created_at'] + 60)
+        ws.send(['EVENT', disc_bad]); r = ws.recv()
+        check(r[2] is False, 'NIP-66 discovery without d rejected')
         # negentropy: same set -> Skip
         ws.send(['REQ', 'all', {'limit': 5000}])
         ids = []

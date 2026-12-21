@@ -1,6 +1,6 @@
 /* Message dispatch: NIP-01 EVENT/REQ/CLOSE, NIP-45 COUNT,
  * NIP-77 NEG-OPEN/NEG-MSG/NEG-CLOSE. Kind semantics for
- * NIP-9/17/24/30/38/40/46/58/59/62/65/70/78 live in store.c
+ * NIP-9/17/24/30/38/40/46/58/59/62/65/66/70/78 live in store.c
  * (deletion, vanish, expiration, replaceable/addressable)
  * and in the checks below (gift wrap, protected). */
 #include "server.h"
@@ -29,7 +29,9 @@ typedef struct sub_node {
   int fidx;        /* filter that registered this key */
   int skip;        /* FILTER_SKIP_* the key guarantees */
   uint64_t keyhash;
-  struct sub_node *next;
+  struct sub_node *next;     /* bucket chain */
+  struct sub_node *prev;     /* bucket chain */
+  struct sub_node *next_sub; /* nodes owned by one sub */
 } sub_node;
 #define SUB_BUCKETS 8192
 static sub_node *sub_buckets[SUB_BUCKETS];
@@ -44,8 +46,12 @@ static void sub_index_add(const char *key,size_t len,sub *s,
   uint64_t h=key_hash(key,len);
   sub_node *node=malloc(sizeof(sub_node));
   node->s=s; node->fidx=fidx; node->skip=skip; node->keyhash=h;
+  node->prev=NULL;
   node->next=sub_buckets[h&(SUB_BUCKETS-1)];
+  if(node->next) node->next->prev=node;
   sub_buckets[h&(SUB_BUCKETS-1)]=node;
+  node->next_sub=s->index_nodes;
+  s->index_nodes=node;
 }
 static void sub_index_register(sub *s){
   for(int i=0;i<s->nfilters;i++){
@@ -129,11 +135,31 @@ static void sub_unlink_global(nostrc_relay *r,sub *target){
   pthread_mutex_unlock(&r->subs_mu);
 }
 static void sub_free(sub *s){
+  /* Unlink this sub's index nodes. They used to stay in
+   * the buckets forever (removed flag only), so after a
+   * query-heavy phase every fanout scanned chains of
+   * dead nodes from thousands of finished REQs: fanout
+   * in a full battery paid for every subscription that
+   * had ever existed, isolated fanout did not. Fanout
+   * scans under subs_mu, so unlinking under the same
+   * lock makes the free safe. */
+  pthread_mutex_lock(&s->owner->relay->subs_mu);
   s->removed=1;
-  free(s->id); s->id=NULL;
+  sub_node *node=s->index_nodes;
+  while(node){
+    sub_node *next=node->next_sub;
+    if(node->prev) node->prev->next=node->next;
+    else sub_buckets[node->keyhash&(SUB_BUCKETS-1)]=node->next;
+    if(node->next) node->next->prev=node->prev;
+    free(node);
+    node=next;
+  }
+  s->index_nodes=NULL;
+  pthread_mutex_unlock(&s->owner->relay->subs_mu);
+  free(s->id);
   for(int i=0;i<s->nfilters;i++) filter_free(&s->filters[i]);
-  free(s->filters); s->filters=NULL; s->nfilters=0;
-  /* struct itself stays: index nodes point at it */
+  free(s->filters);
+  free(s);
 }
 static void conn_remove_sub(conn *c,const char *id){
   sub **pp=&c->subs;
@@ -200,7 +226,8 @@ void relay_fanout(nostrc_relay *r,const event *ev,
   /* Collect matches under subs_mu, append outside it:
    * holding the global lock across 1000 appends serialized
    * every writer thread behind one fanout. */
-  typedef struct { conn *c; char *prefix; size_t plen; } hit;
+  typedef struct { conn *c; char *prefix; size_t plen;
+                   char pbuf[96]; } hit;
   hit *hits=NULL; size_t nhits=0,caphits=0;
   for(int ki=0;ki<nkeys;ki++){
     uint64_t h=key_hash(keys[ki],klens[ki]);
@@ -211,35 +238,145 @@ void relay_fanout(nostrc_relay *r,const event *ev,
       if(!filter_match_skip(&s->filters[node->fidx],&m,now,node->skip))
         continue;
       s->stamp=stamp; /* delivered: other filters need not run */
-      buf prefix; buf_init(&prefix);
-      buf_adds(&prefix,"[\"EVENT\",\"");
-      buf_json_escape(&prefix,s->id);
-      buf_adds(&prefix,"\",");
       if(nhits==caphits){
         caphits=caphits?caphits*2:64;
         hits=realloc(hits,caphits*sizeof(hit));
       }
+      hit *hit=&hits[nhits];
+      hit->c=s->owner;
+      /* Prefix on the stack inside the hit: a malloc per
+       * delivery (21k/s in fanout) bought nothing. Only
+       * an overlong subscription id allocates. */
+      size_t idlen=strlen(s->id);
+      int id_plain=idlen+16<=sizeof hit->pbuf;
+      for(size_t k=0;id_plain&&k<idlen;k++)
+        if(s->id[k]=='"'||s->id[k]=='\\'||
+           (unsigned char)s->id[k]<0x20) id_plain=0;
+      if(id_plain){
+        int n=snprintf(hit->pbuf,sizeof hit->pbuf,
+                       "[\"EVENT\",\"%s\",",s->id);
+        hit->prefix=NULL;
+        hit->plen=(size_t)n;
+      } else {
+        buf prefix; buf_init(&prefix);
+        buf_adds(&prefix,"[\"EVENT\",\"");
+        buf_json_escape(&prefix,s->id);
+        buf_adds(&prefix,"\",");
+        hit->prefix=prefix.p;
+        hit->plen=prefix.len;
+      }
       conn_ref(s->owner);
-      hits[nhits].c=s->owner;
-      hits[nhits].prefix=prefix.p;
-      hits[nhits].plen=prefix.len;
       nhits++;
     }
   }
   for(int i=0;i<nowned;i++) free(owned[i]);
   buf_free(&author_key);
   pthread_mutex_unlock(&r->subs_mu);
-  for(size_t i=0;i<nhits;i++){
-    struct iovec parts[3]={
-      {hits[i].prefix,hits[i].plen},
-      {(void*)raw,rawlen},
-      {"]",1}
-    };
-    conn_append_parts(hits[i].c,parts,3);
-    free(hits[i].prefix);
-    conn_unref(hits[i].c);
+  if(nhits){
+    /* Dispatch append+flush to fanout workers partitioned
+     * by conn. Doing it in the write thread serialized
+     * insert+match+append+send behind one thread: at
+     * 2,000 events/s with ~10.5 hits each that thread was
+     * the queue, and delivery p50 went to seconds in a
+     * full battery while isolated fanout looked fine.
+     * One shared raw copy per event; per-conn order is
+     * dispatch order because a conn always hashes to the
+     * same worker. Backpressure: if the queues grow past
+     * the cap, append inline instead of queueing more. */
+    fanout_batch *batch=malloc(sizeof(fanout_batch));
+    batch->raw=malloc(rawlen);
+    memcpy(batch->raw,raw,rawlen);
+    batch->rawlen=rawlen;
+    batch->refs=0;
+    int queued=0;
+    pthread_mutex_lock(&r->fanout_mu);
+    if(r->fanout_queued<200000){
+      int wake[16]={0};
+      for(size_t i=0;i<nhits;i++){
+        fanout_task *task=malloc(sizeof(fanout_task)+hits[i].plen);
+        task->c=hits[i].c;
+        task->batch=batch;
+        task->plen=hits[i].plen;
+        memcpy(task->prefix,
+               hits[i].prefix?hits[i].prefix:hits[i].pbuf,
+               hits[i].plen);
+        task->next=NULL;
+        __sync_fetch_and_add(&batch->refs,1);
+        int w=(int)(((uintptr_t)hits[i].c>>4)%(uintptr_t)r->fanout_n);
+        if(r->fanout_tail[w]) r->fanout_tail[w]->next=task;
+        else r->fanout_head[w]=task;
+        r->fanout_tail[w]=task;
+        wake[w]=1;
+      }
+      r->fanout_queued+=nhits;
+      queued=1;
+      for(int w=0;w<r->fanout_n;w++)
+        if(wake[w]) pthread_cond_signal(&r->fanout_cond[w]);
+    }
+    pthread_mutex_unlock(&r->fanout_mu);
+    if(!queued){
+      for(size_t i=0;i<nhits;i++){
+        struct iovec parts[3]={
+          {hits[i].prefix?hits[i].prefix:hits[i].pbuf,hits[i].plen},
+          {(void*)raw,rawlen},
+          {"]",1}
+        };
+        conn_append_parts_ex(hits[i].c,parts,3,0);
+        conn_unref(hits[i].c);
+      }
+      free(batch->raw);
+      free(batch);
+    }
   }
+  for(size_t i=0;i<nhits;i++) free(hits[i].prefix);
   free(hits);
+}
+
+void *relay_fanout_loop(void *arg){
+  fanout_arg *a=arg;
+  nostrc_relay *r=a->r;
+  int idx=a->idx;
+  for(;;){
+    /* Pop a batch: when lagging, many tasks for the same
+     * conn are queued and their appends coalesce in the
+     * conn buffer. Flushing from here (per delivery or
+     * per distinct conn) measured far worse than the net
+     * loop's dirty-list flushing, so workers only append
+     * and the net loop sends. */
+    fanout_task *batch[256];
+    int n=0;
+    pthread_mutex_lock(&r->fanout_mu);
+    while(!r->fanout_head[idx]&&!r->pipe_shutdown)
+      pthread_cond_wait(&r->fanout_cond[idx],&r->fanout_mu);
+    while(r->fanout_head[idx]&&n<256){
+      fanout_task *task=r->fanout_head[idx];
+      r->fanout_head[idx]=task->next;
+      if(!r->fanout_head[idx]) r->fanout_tail[idx]=NULL;
+      r->fanout_queued--;
+      batch[n++]=task;
+    }
+    pthread_mutex_unlock(&r->fanout_mu);
+    if(!n) break; /* shutdown, queue drained */
+    for(int i=0;i<n;i++){
+      fanout_task *task=batch[i];
+      struct iovec parts[3]={
+        {task->prefix,task->plen},
+        {task->batch->raw,task->batch->rawlen},
+        {"]",1}
+      };
+      conn_append_parts_ex(task->c,parts,3,0);
+    }
+    for(int i=0;i<n;i++){
+      fanout_task *task=batch[i];
+      conn_unref(task->c);
+      if(__sync_fetch_and_sub(&task->batch->refs,1)==1){
+        free(task->batch->raw);
+        free(task->batch);
+      }
+      free(task);
+    }
+  }
+  return NULL;
 }
 
 /* ---- pipeline: verify -> sequencer -> write/query ---- */
@@ -303,7 +440,11 @@ static void prepare_event(job *j){
     j->raw=malloc(rawlen); memcpy(j->raw,brace,rawlen);
     j->rawlen=rawlen;
   }
-  if(event_verify_sig(&j->ev)){
+  const char *kind_reason=NULL;
+  if(event_validate_relay_kinds(&j->ev,&kind_reason)){
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
+  } else if(event_verify_sig(&j->ev)){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
   } else if(j->ev.is_protected){
@@ -854,4 +995,8 @@ void relay_pipeline_wake(nostrc_relay *r){
   pthread_cond_broadcast(&r->write_cond);
   pthread_cond_broadcast(&r->query_cond);
   pthread_mutex_unlock(&r->pipe_mu);
+  pthread_mutex_lock(&r->fanout_mu);
+  for(int w=0;w<r->fanout_n;w++)
+    pthread_cond_broadcast(&r->fanout_cond[w]);
+  pthread_mutex_unlock(&r->fanout_mu);
 }

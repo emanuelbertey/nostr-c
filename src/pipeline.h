@@ -36,6 +36,21 @@ typedef struct job {
   struct job *vnext; /* verify queue */
   struct job *qnext; /* query queue */
 } job;
+/* Fanout delivery: one hit (conn + EVENT prefix) pointing
+ * at a shared copy of the raw event. Workers are
+ * partitioned by conn, so per-conn delivery order is the
+ * dispatch order. */
+typedef struct fanout_batch {
+  char *raw; size_t rawlen;
+  volatile int refs;
+} fanout_batch;
+typedef struct fanout_task {
+  conn *c;
+  fanout_batch *batch;
+  size_t plen;
+  struct fanout_task *next;
+  char prefix[];
+} fanout_task;
 typedef struct write_task {
   job *head; int n;  /* consecutive EVENTs, one conn */
   struct write_task *next;
@@ -47,5 +62,7 @@ void relay_submit(conn *c,char *msg,size_t len);
 void *relay_verify_loop(void *arg);
 void *relay_write_loop(void *arg);
 void *relay_query_loop(void *arg);
+typedef struct { nostrc_relay *r; int idx; } fanout_arg;
+void *relay_fanout_loop(void *arg);
 void relay_pipeline_wake(nostrc_relay *r); /* shutdown */
 #endif

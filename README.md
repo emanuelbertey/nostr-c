@@ -7,7 +7,13 @@ are linked into it statically, so it is a single `.so`
 with everything inside. The relay binary is `nostrc`.
 
 Implemented NIPs (only these): 1, 9, 11, 17, 24, 30, 38,
-40, 45, 46, 58, 59, 62, 65, 70, 77, 78.
+40, 45, 46, 58, 59, 62, 65, 66, 70, 77, 78.
+
+NIP-65 relay lists (kind 10002, `r` tags with optional
+read/write markers) and NIP-66 relay discovery and
+monitor announcements (kinds 30166/10166) are validated
+on insert and stored with replaceable/addressable
+semantics.
 
 ## Build
 
@@ -29,6 +35,8 @@ is configurable:
   store, then fan out and send OKs.
 - **query** threads run REQ/COUNT/NEG and assemble JSON
   answers.
+- **fanout** threads append subscription deliveries,
+  partitioned by connection so per-conn order holds.
 
 A per-connection sequencer releases jobs in message
 order, so parallelism across connections never reorders
@@ -37,16 +45,18 @@ one client's EVENT -> REQ or OK stream.
 Defaults:
 
     [threads]
-    net = 1
+    net = 2
     verify = 4
     write = 1
     query = 2
+    fanout = 2
 
 Set them in `relay.toml` (see `relay.toml.example`), with
-`--net-threads`, `--verify-threads`, `--write-threads`
-and `--query-threads` flags, or with the
-`NOSTRC_NET_THREADS`, `NOSTRC_VERIFY_THREADS`,
-`NOSTRC_WRITE_THREADS` and `NOSTRC_QUERY_THREADS`
+`--net-threads`, `--verify-threads`, `--write-threads`,
+`--query-threads` and `--fanout-threads` flags, or with
+the `NOSTRC_NET_THREADS`, `NOSTRC_VERIFY_THREADS`,
+`NOSTRC_WRITE_THREADS`, `NOSTRC_QUERY_THREADS` and
+`NOSTRC_FANOUT_THREADS`
 environment variables. One writer is the default on
 purpose: a single LevelDB serializes inserts internally,
 so extra writers only parallelize fanout/OK work.
@@ -93,8 +103,8 @@ copies on a cache hit.
 ## Benchmark
 
 Local VM (shared, 1.5 CPU), 100k-event dataset, 8 load
-connections, default threads (net=1, verify=4, write=1,
-query=2): ingest ~11.4k events/s, latest_100
+connections, default threads (net=2, verify=4, write=1,
+query=2, fanout=2): ingest ~11.4k events/s, latest_100
 ~11-12k queries/s warm, time_window ~1.4k queries/s,
 fanout 1,000 subscribers at 2,000 events/s with zero
 missed deliveries, 184 MB on disk after ingest.

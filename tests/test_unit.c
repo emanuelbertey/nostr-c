@@ -1,6 +1,7 @@
 /* Unit tests: hashes, ws accept, event verify, store,
  * query, count, negentropy fingerprint round-trip. */
 #include "../src/count.h"
+#include "../src/event.h"
 #include "../src/hex.h"
 #include "../src/neg.h"
 #include "../src/query.h"
@@ -174,6 +175,60 @@ int main(void){
         CHECK(sink_ids[k][0]==(uint8_t)i&&sink_ids[k][1]==(uint8_t)(i>>8));
       }
       filter_free(&f); yyjson_doc_free(fdoc);
+    }
+  }
+
+  /* NIP-65 / NIP-66 tag validation. */
+  {
+    const char *cases[][2]={
+      /* kind, tags JSON; valid ones first */
+      {"10002","[[\"r\",\"wss://relay.example.com\"],"
+               "[\"r\",\"wss://read.example.com\",\"read\"],"
+               "[\"r\",\"ws://write.example.com\",\"write\"]]"},
+      {"10166","[[\"frequency\",\"3600\"],[\"timeout\",\"5000\",\"open\"],"
+               "[\"c\",\"open\"],[\"c\",\"nip11\"],[\"g\",\"u4pruyd\"]]"},
+      {"30166","[[\"d\",\"wss://relay.example.com\"],"
+               "[\"rtt-open\",\"120\"],[\"rtt-read\",\"80\"],"
+               "[\"n\",\"clearnet\"],[\"N\",\"65\"],[\"N\",\"66\"],"
+               "[\"R\",\"!auth\"],[\"k\",\"1\"],[\"k\",\"!20001\"],"
+               "[\"g\",\"u4pruyd\"],[\"T\",\"PublicInbox\"]]"},
+      {"1","[]"},
+    };
+    const char *bad[][2]={
+      {"10002","[]"},
+      {"10002","[[\"r\",\"https://relay.example.com\"]]"},
+      {"10002","[[\"r\",\"wss://relay.example.com\",\"both\"]]"},
+      {"10166","[[\"frequency\",\"0\"]]"},
+      {"10166","[[\"c\",\"Open\"]]"},
+      {"10166","[]"},
+      {"30166","[[\"n\",\"clearnet\"]]"},
+      {"30166","[[\"d\",\"relay.example.com\"]]"},
+      {"30166","[[\"d\",\"wss://relay.example.com\"],[\"n\",\"vpn\"]]"},
+      {"30166","[[\"d\",\"wss://relay.example.com\"],[\"rtt-open\",\"-5\"]]"},
+      {"30166","[[\"d\",\"wss://relay.example.com\"],[\"R\",\"!free\"]]"},
+    };
+    char json[1024];
+    for(size_t i=0;i<sizeof cases/sizeof cases[0];i++){
+      snprintf(json,sizeof json,
+        "{\"id\":\"%064d\",\"pubkey\":\"%064d\",\"created_at\":1,"
+        "\"kind\":%s,\"tags\":%s,\"content\":\"\",\"sig\":\"%0128d\"}",
+        0,0,cases[i][0],cases[i][1],0);
+      yyjson_doc *d=yyjson_read(json,strlen(json),0);
+      event e; const char *reason=NULL;
+      CHECK(d&&event_parse(yyjson_doc_get_root(d),&e)==0);
+      CHECK(event_validate_relay_kinds(&e,&reason)==0);
+      event_free(&e); yyjson_doc_free(d);
+    }
+    for(size_t i=0;i<sizeof bad/sizeof bad[0];i++){
+      snprintf(json,sizeof json,
+        "{\"id\":\"%064d\",\"pubkey\":\"%064d\",\"created_at\":1,"
+        "\"kind\":%s,\"tags\":%s,\"content\":\"\",\"sig\":\"%0128d\"}",
+        0,0,bad[i][0],bad[i][1],0);
+      yyjson_doc *d=yyjson_read(json,strlen(json),0);
+      event e; const char *reason=NULL;
+      CHECK(d&&event_parse(yyjson_doc_get_root(d),&e)==0);
+      CHECK(event_validate_relay_kinds(&e,&reason)!=0);
+      event_free(&e); yyjson_doc_free(d);
     }
   }
 

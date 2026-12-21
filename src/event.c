@@ -52,8 +52,11 @@ int event_parse(yyjson_val *obj,event *ev){
     if(!yyjson_is_str(name)) goto bad;
     yyjson_val *val=yyjson_arr_size(tag)>1?yyjson_arr_get(tag,1):NULL;
     if(val&&!yyjson_is_str(val)) goto bad;
+    yyjson_val *extra=yyjson_arr_size(tag)>2?yyjson_arr_get(tag,2):NULL;
+    if(extra&&!yyjson_is_str(extra)) goto bad;
     ev->tags[ev->ntags].name=xstrndup(yyjson_get_str(name),yyjson_get_len(name));
     ev->tags[ev->ntags].value=val?xstrndup(yyjson_get_str(val),yyjson_get_len(val)):xstrndup("",0);
+    ev->tags[ev->ntags].extra=extra?xstrndup(yyjson_get_str(extra),yyjson_get_len(extra)):xstrndup("",0);
     ev->ntags++;
   }
   for(int t=0;t<ev->ntags;t++){
@@ -61,8 +64,8 @@ int event_parse(yyjson_val *obj,event *ev){
       ev->expiration=strtoll(ev->tags[t].value,NULL,10);
     else if(!strcmp(ev->tags[t].name,"-"))
       ev->is_protected=1;
-    else if(!strcmp(ev->tags[t].name,"d"))
-      ev->dtag=ev->tags[t].value;
+    else if(!strcmp(ev->tags[t].name,"d")&&!ev->dtag[0])
+      ev->dtag=ev->tags[t].value; /* first d wins */
   }
   return 0;
 bad:
@@ -71,7 +74,7 @@ bad:
 }
 
 void event_free(event *ev){
-  for(int i=0;i<ev->ntags;i++){free(ev->tags[i].name);free(ev->tags[i].value);}
+  for(int i=0;i<ev->ntags;i++){free(ev->tags[i].name);free(ev->tags[i].value);free(ev->tags[i].extra);}
   free(ev->tags); ev->tags=NULL; ev->ntags=0;
 }
 
@@ -157,4 +160,171 @@ int event_verify_sig(const event *ev){
 int event_verify(yyjson_val *obj,const event *ev){
   if(event_check_id(obj,ev)) return -1;
   return event_verify_sig(ev);
+}
+
+/* ---- NIP-65 / NIP-66 tag validation ---- */
+static int is_ws_url(const char *u){
+  size_t n=strlen(u);
+  if(!strncmp(u,"wss://",6)) return n>6&&!strchr(u,' ');
+  if(!strncmp(u,"ws://",5)) return n>5&&!strchr(u,' ');
+  return 0;
+}
+static int relay_is_hex64(const char *u){
+  if(strlen(u)!=64) return 0;
+  for(int i=0;i<64;i++){
+    char c=u[i];
+    if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return 0;
+  }
+  return 1;
+}
+static int is_uint(const char *u,long max){
+  if(!*u) return 0;
+  long v=0;
+  for(const char *p=u;*p;p++){
+    if(*p<'0'||*p>'9') return 0;
+    v=v*10+(*p-'0');
+    if(v>max) return 0;
+  }
+  return 1;
+}
+static int is_geohash(const char *u){
+  /* Base32 geohash alphabet: 0-9 and b-z minus a,i,l,o. */
+  if(!*u) return 0;
+  for(const char *p=u;*p;p++){
+    char c=*p;
+    if(c>='0'&&c<='9') continue;
+    if(c>='b'&&c<='z'&&c!='i'&&c!='l'&&c!='o') continue;
+    return 0;
+  }
+  return 1;
+}
+static int is_lower_word(const char *u){
+  if(!*u) return 0;
+  for(const char *p=u;*p;p++){
+    char c=*p;
+    if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-')) return 0;
+  }
+  return 1;
+}
+int event_validate_relay_kinds(const event *ev,const char **reason){
+  *reason="";
+  if(ev->kind==10002){
+    /* NIP-65 relay list: at least one r tag, relay URL
+     * value, optional read/write marker (no marker =
+     * both). Replaceable storage is generic. */
+    int nr=0;
+    for(int i=0;i<ev->ntags;i++){
+      if(strcmp(ev->tags[i].name,"r")) continue;
+      nr++;
+      if(!is_ws_url(ev->tags[i].value)){
+        *reason="invalid: relay list r tag is not a relay URL";
+        return -1;
+      }
+      const char *marker=ev->tags[i].extra;
+      if(marker[0]&&strcmp(marker,"read")&&strcmp(marker,"write")){
+        *reason="invalid: relay list marker must be read or write";
+        return -1;
+      }
+    }
+    if(!nr){
+      *reason="invalid: relay list without r tags";
+      return -1;
+    }
+    return 0;
+  }
+  if(ev->kind==10166){
+    /* NIP-66 monitor announcement (replaceable). */
+    int seen=0;
+    for(int i=0;i<ev->ntags;i++){
+      const char *name=ev->tags[i].name;
+      const char *value=ev->tags[i].value;
+      if(!strcmp(name,"frequency")){
+        seen=1;
+        if(!is_uint(value,31536000)||!strcmp(value,"0")){
+          *reason="invalid: monitor frequency";
+          return -1;
+        }
+      } else if(!strcmp(name,"timeout")){
+        if(!is_uint(value,3600000)){
+          *reason="invalid: monitor timeout";
+          return -1;
+        }
+        if(ev->tags[i].extra[0]&&!is_lower_word(ev->tags[i].extra)){
+          *reason="invalid: monitor timeout scope";
+          return -1;
+        }
+      } else if(!strcmp(name,"c")){
+        seen=1;
+        if(!is_lower_word(value)){
+          *reason="invalid: monitor check name";
+          return -1;
+        }
+      } else if(!strcmp(name,"g")){
+        if(!is_geohash(value)){
+          *reason="invalid: monitor geohash";
+          return -1;
+        }
+      }
+    }
+    if(!seen){
+      *reason="invalid: monitor announcement without frequency or checks";
+      return -1;
+    }
+    return 0;
+  }
+  if(ev->kind==30166){
+    /* NIP-66 relay discovery (addressable by d = relay
+     * URL, or hex pubkey for relays without a URL). */
+    if(!ev->dtag[0]||(!is_ws_url(ev->dtag)&&!relay_is_hex64(ev->dtag))){
+      *reason="invalid: discovery d tag must be a relay URL";
+      return -1;
+    }
+    for(int i=0;i<ev->ntags;i++){
+      const char *name=ev->tags[i].name;
+      const char *value=ev->tags[i].value;
+      if(!strcmp(name,"rtt-open")||!strcmp(name,"rtt-read")||
+         !strcmp(name,"rtt-write")){
+        if(!is_uint(value,3600000)){
+          *reason="invalid: discovery rtt value";
+          return -1;
+        }
+      } else if(!strcmp(name,"n")){
+        if(strcmp(value,"clearnet")&&strcmp(value,"tor")&&
+           strcmp(value,"i2p")&&strcmp(value,"loki")){
+          *reason="invalid: discovery network type";
+          return -1;
+        }
+      } else if(!strcmp(name,"N")){
+        if(!is_uint(value,10000)){
+          *reason="invalid: discovery NIP number";
+          return -1;
+        }
+      } else if(!strcmp(name,"R")){
+        const char *v=value[0]=='!'?value+1:value;
+        if(strcmp(v,"auth")&&strcmp(v,"writes")&&
+           strcmp(v,"pow")&&strcmp(v,"payment")){
+          *reason="invalid: discovery requirement";
+          return -1;
+        }
+      } else if(!strcmp(name,"k")){
+        const char *v=value[0]=='!'?value+1:value;
+        if(!is_uint(v,65535)){
+          *reason="invalid: discovery kind value";
+          return -1;
+        }
+      } else if(!strcmp(name,"g")){
+        if(!is_geohash(value)){
+          *reason="invalid: discovery geohash";
+          return -1;
+        }
+      } else if(!strcmp(name,"T")||!strcmp(name,"t")){
+        if(!value[0]){
+          *reason="invalid: discovery type/topic";
+          return -1;
+        }
+      }
+    }
+    return 0;
+  }
+  return 0;
 }

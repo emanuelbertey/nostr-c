@@ -5,8 +5,10 @@
  *   --verify-threads N   EVENT parse + signature verify
  *   --write-threads N    group-commit store + fanout
  *   --query-threads N    REQ/COUNT/NEG + JSON assembly
+ *   --fanout-threads N   subscription delivery append
  * Environment: NOSTRC_NET_THREADS, NOSTRC_VERIFY_THREADS,
- * NOSTRC_WRITE_THREADS, NOSTRC_QUERY_THREADS. */
+ * NOSTRC_WRITE_THREADS, NOSTRC_QUERY_THREADS,
+ * NOSTRC_FANOUT_THREADS. */
 #include "../include/nostrc.h"
 #include "config.h"
 #include <stdio.h>
@@ -15,7 +17,7 @@
 int main(int argc,char **argv){
   int port=7777;
   const char *dir="./data";
-  nostrc_threads t={0,0,0,0};
+  nostrc_threads t={0,0,0,0,0};
   config_defaults(&t);
   config_load_file(&t,"relay.toml");
   int pos=0;
@@ -30,6 +32,8 @@ int main(int argc,char **argv){
       t.write_threads=atoi(argv[++i]);
     else if(!strcmp(argv[i],"--query-threads")&&i+1<argc)
       t.query_threads=atoi(argv[++i]);
+    else if(!strcmp(argv[i],"--fanout-threads")&&i+1<argc)
+      t.fanout_threads=atoi(argv[++i]);
     else if(pos==0) port=atoi(argv[i]),pos++;
     else if(pos==1) dir=argv[i],pos++;
   }
@@ -37,10 +41,10 @@ int main(int argc,char **argv){
   if(!r){ fprintf(stderr,"nostrc: cannot open %s\n",dir); return 1; }
   nostrc_threads used; nostrc_threads_used(r,&used);
   printf("nostrc listening on %d, data %s, %ld events, "
-         "threads net=%d verify=%d write=%d query=%d\n",
+         "threads net=%d verify=%d write=%d query=%d fanout=%d\n",
          port,dir,nostrc_event_count(r),
          used.net_threads,used.verify_threads,
-         used.write_threads,used.query_threads);
+         used.write_threads,used.query_threads,used.fanout_threads);
   fflush(stdout);
   nostrc_serve(r);
   nostrc_close(r);

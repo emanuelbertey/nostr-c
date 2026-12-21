@@ -1,14 +1,18 @@
 /* Store: LevelDB persistence + in-RAM metadata and counters.
  *
- * LevelDB keys (raw stored once, in the covering created
- * index; every other index is keys only). Raw by id resolves
- * through the RAM meta (id -> created) to the c key:
+ * LevelDB keys. Raw is stored once, in the covering
+ * created index; raw by id resolves through the RAM meta
+ * (id -> created) to the c key:
  *   c<inv_created><id>             -> raw JSON (covering)
- *   k<kind><inv_created><id>       -> ""
- *   a<pubkey><inv_created><id>     -> ""
- *   t<name><value>\0<inv_created><id> -> ""  (1-char tags)
  *   x<id>                          -> pubkey (NIP-09 tombstone)
  *   v<pubkey>                      -> vanish ts (NIP-62)
+ * Kind/author/tag indexes live only in RAM, rebuilt from
+ * the c scan at open. They used to be LevelDB keys too,
+ * but nothing ever read them: each insert paid ~6 puts
+ * (measured 107 us/event of LevelDB write in fanout)
+ * for indexes that were rebuilt from c anyway. Deletes
+ * still remove the old k/a/t keys so pre-existing
+ * databases shed them as events are deleted.
  * inv_created is big-endian (INT64_MAX - created_at), so a
  * forward scan is newest first.
  *
@@ -108,6 +112,18 @@ struct store {
   hmap idx_author;   /* pub -> vec index */
   hmap idx_author_kind; /* pub+kind(4) -> vec index */
   idxvec idx_all;    /* every meta, newest-first */
+  /* Lock-free id set for the duplicate fast path: verify
+   * threads probe it without the store rwlock. Taking the
+   * read lock per EVENT queued every verify thread behind
+   * the writer's group-commit batch (measured 261 us of
+   * wall time per event in fanout, vs ~1 us uncontended).
+   * Slots: 0 empty, 1 present, 2 deleted. Only the writer
+   * (write lock held) adds or marks; readers load the
+   * table pointer once. Retired tables after a grow are
+   * kept so in-flight readers stay valid. */
+  struct idslot { int state; uint8_t id[32]; } *idset;
+  size_t idset_cap, idset_n;
+  struct idslot **idset_retired; size_t idset_nretired;
   int building;      /* open-time rebuild: append, sort once */
   long total;
   /* raw cache: FIFO eviction queue of meta indices */
@@ -133,11 +149,12 @@ typedef void (*key_cb)(void *ctx,const char *key,size_t klen,int covering);
 static void each_index_key(const uint8_t id[32],const uint8_t pub[32],
                            int64_t created,int kind,
                            tagv *tags,int ntags,
-                           key_cb cb,void *ctx){
+                           key_cb cb,void *ctx,int legacy){
   char key[1024];
   /* c<inv><id> */
   key[0]='c'; put_be64((uint8_t*)key+1,inv_created(created));
   memcpy(key+9,id,32); cb(ctx,key,41,1);
+  if(!legacy) return; /* insert: covering key only */
   /* k<kind><inv><id> */
   key[0]='k'; put_be32((uint8_t*)key+1,(uint32_t)kind);
   put_be64((uint8_t*)key+5,inv_created(created));
@@ -389,13 +406,93 @@ static void meta_fill(meta *m,const event *ev){
   for(int i=0;i<ev->ntags;i++){
     m->tags[i].name=strdup(ev->tags[i].name);
     m->tags[i].value=strdup(ev->tags[i].value);
+    m->tags[i].extra=strdup(ev->tags[i].extra?ev->tags[i].extra:"");
   }
+}
+
+
+typedef struct idslot idslot;
+static size_t idset_probe(idslot *tab,size_t cap,const uint8_t id[32],
+                          int *found){
+  size_t mask=cap-1;
+  size_t i=hash_bytes(id,32)&mask;
+  for(;;){
+    int st=__atomic_load_n(&tab[i].state,__ATOMIC_ACQUIRE);
+    if(st==0){ *found=0; return i; }
+    if(!memcmp(tab[i].id,id,32)){ *found=st; return i; }
+    i=(i+1)&mask;
+  }
+}
+static void idset_grow(store *s){
+  size_t ncap=s->idset_cap?s->idset_cap*2:32768;
+  idslot *nt=calloc(ncap,sizeof(idslot));
+  idslot *old=__atomic_load_n(&s->idset,__ATOMIC_ACQUIRE);
+  if(old){
+    for(size_t i=0;i<s->idset_cap;i++){
+      int st=__atomic_load_n(&old[i].state,__ATOMIC_ACQUIRE);
+      if(!st) continue;
+      int found;
+      size_t j=idset_probe(nt,ncap,old[i].id,&found);
+      memcpy(nt[j].id,old[i].id,32);
+      __atomic_store_n(&nt[j].state,st,__ATOMIC_RELEASE);
+    }
+    s->idset_retired=realloc(s->idset_retired,
+      (s->idset_nretired+1)*sizeof(idslot*));
+    s->idset_retired[s->idset_nretired++]=old;
+  }
+  s->idset_cap=ncap;
+  __atomic_store_n(&s->idset,nt,__ATOMIC_RELEASE);
+}
+/* Writer only (write lock or open). */
+static void idset_add(store *s,const uint8_t id[32]){
+  if(!s->idset_cap||(s->idset_n+1)*10>s->idset_cap*7)
+    idset_grow(s);
+  int found;
+  size_t i=idset_probe(s->idset,s->idset_cap,id,&found);
+  if(found==1) return;
+  if(found==0) s->idset_n++;
+  memcpy(s->idset[i].id,id,32);
+  __atomic_store_n(&s->idset[i].state,1,__ATOMIC_RELEASE);
+}
+static void idset_mark_deleted(store *s,const uint8_t id[32]){
+  /* Current table plus retired ones a reader may hold.
+   * Retired[i] had cap = current >> (nretired - i). */
+  if(s->idset){
+    int found;
+    size_t i=idset_probe(s->idset,s->idset_cap,id,&found);
+    if(found==1)
+      __atomic_store_n(&s->idset[i].state,2,__ATOMIC_RELEASE);
+  }
+  for(size_t t=0;t<s->idset_nretired;t++){
+    size_t cap=s->idset_cap>>(s->idset_nretired-t);
+    int found;
+    size_t i=idset_probe(s->idset_retired[t],cap,id,&found);
+    if(found==1)
+      __atomic_store_n(&s->idset_retired[t][i].state,2,
+                       __ATOMIC_RELEASE);
+  }
+}
+static int idset_contains(store *s,const uint8_t id[32]){
+  idslot *tab=__atomic_load_n(&s->idset,__ATOMIC_ACQUIRE);
+  if(!tab) return 0;
+  /* Cap is set before the pointer is published on grow,
+   * so a changed pointer means the cap read may belong
+   * to the other table: reload both. */
+  size_t cap=s->idset_cap;
+  if(__atomic_load_n(&s->idset,__ATOMIC_ACQUIRE)!=tab){
+    tab=__atomic_load_n(&s->idset,__ATOMIC_ACQUIRE);
+    cap=s->idset_cap;
+  }
+  int found;
+  idset_probe(tab,cap,id,&found);
+  return found==1;
 }
 
 /* Caller holds write lock. */
 static void meta_delete(store *s,meta *m,leveldb_writebatch_t *batch){
   if(m->deleted) return;
   m->deleted=1;
+  idset_mark_deleted(s,m->id);
   if(m->raw_cache&&!__atomic_load_n(&m->raw_refs,__ATOMIC_ACQUIRE)){
     s->cache_bytes-=m->raw_cache_len;
     char *dead=m->raw_cache;
@@ -405,7 +502,7 @@ static void meta_delete(store *s,meta *m,leveldb_writebatch_t *batch){
   }
   /* pinned: store_raw_release frees it when refs drop */
   batch_ctx c={batch,NULL,0,1};
-  each_index_key(m->id,m->pub,m->created,m->kind,m->tags,m->ntags,batch_cb,&c);
+  each_index_key(m->id,m->pub,m->created,m->kind,m->tags,m->ntags,batch_cb,&c,1);
   counters_add(s,m,-1);
 }
 
@@ -491,6 +588,10 @@ store *store_open(const char *dir){
    * maintain order through the sorted tail. */
   idxvec_sort(s,&s->idx_all);
   for(size_t i=0;i<s->nvecs;i++) idxvec_sort(s,&s->vecs[i]);
+  for(size_t i=0;i<s->nmeta;i++){
+    idset_add(s,s->metas[i].id);
+    if(s->metas[i].deleted) idset_mark_deleted(s,s->metas[i].id);
+  }
   s->building=0;
   return s;
 }
@@ -524,10 +625,8 @@ const meta *store_meta_by_id(store *s,const uint8_t id[32]){
   return m->deleted?NULL:m;
 }
 int store_has_id(store *s,const uint8_t id[32]){
-  pthread_rwlock_rdlock(&s->lock);
-  int has=store_meta_by_id(s,id)!=NULL;
-  pthread_rwlock_unlock(&s->lock);
-  return has;
+  /* Lock-free: see idset comment in struct store. */
+  return idset_contains(s,id);
 }
 /* RAM raw cache budget: 128 MB. At 32 MB exact_ids_100
  * (100 random ids over ~165 MB of raw in the 100k bench)
@@ -797,11 +896,12 @@ static enum insert_result insert_locked(store *s,const event *ev,
   }
   batch_ctx c={batch,raw,rawlen,0};
   each_index_key(ev->id,ev->pub,ev->created,ev->kind,ev->tags,ev->ntags,
-                 batch_cb,&c);
+                 batch_cb,&c,0);
   meta *m=meta_new_slot(s);
   meta_fill(m,ev);
   size_t idx=s->nmeta-1;
   hmap_set(&s->by_id,m->id,32,(int64_t)idx);
+  idset_add(s,m->id);
   if(ck){ hmap_set(&s->coord,(uint8_t*)ck,clen,(int64_t)idx); free(ck); }
   counters_add(s,m,1);
   index_add(s,m,(int32_t)idx);

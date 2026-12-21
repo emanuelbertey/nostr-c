@@ -2,7 +2,8 @@
 # or pass --config FILE. Flags and NOSTRC_*_THREADS
 # environment variables override these values.
 [threads]
-net = 1
+net = 2
 verify = 4
 write = 1
 query = 2
+fanout = 2

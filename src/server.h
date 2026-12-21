@@ -10,8 +10,10 @@
 #include <pthread.h>
 #include "compat.h"
 
+struct sub_node;
 typedef struct sub {
   conn *owner;
+  struct sub_node *index_nodes; /* fanout index nodes owned */
   char *id;
   filter *filters;
   int nfilters;
@@ -30,7 +32,10 @@ typedef struct neg_entry {
 struct conn {
   int fd;
   pthread_mutex_t write_mu;
-  buf out; /* framed bytes pending flush */
+  pthread_mutex_t flush_mu; /* one flusher per conn */
+  buf out;
+  buf spare; /* swapped-out buffer being sent */ /* framed bytes pending flush */
+  size_t out_off; /* bytes of out already sent */
   struct conn *next_all;
   struct conn *next_dirty;
   int in_dirty;
@@ -68,7 +73,7 @@ struct nostrc_relay {
   pthread_mutex_t dirty_mu;
   conn **dirty_heads; /* one list per net loop */
   /* pipeline pools + sequencer */
-  pthread_t *verify_tids, *write_tids, *query_tids;
+  pthread_t *verify_tids, *write_tids, *query_tids, *fanout_tids;
   pthread_mutex_t pipe_mu;
   pthread_cond_t verify_cond, write_cond, query_cond;
   job *verify_head, *verify_tail;
@@ -76,6 +81,12 @@ struct nostrc_relay {
   job *query_head, *query_tail;
   long inflight;      /* jobs submitted, not yet done */
   int pipe_shutdown;
+  /* fanout append/flush workers, partitioned by conn */
+  pthread_mutex_t fanout_mu;
+  pthread_cond_t *fanout_cond;
+  fanout_task **fanout_head, **fanout_tail;
+  int fanout_n;
+  long fanout_queued;
   /* subscriptions / connections */
   pthread_mutex_t subs_mu;
   sub *all_subs;
@@ -91,6 +102,8 @@ void relay_fanout(struct nostrc_relay *r,const event *ev,
 void relay_conn_closed(conn *c);
 int conn_send(conn *c,const char *data,size_t len);
 void conn_append_parts(conn *c,struct iovec *parts,int nparts);
+void conn_append_parts_ex(conn *c,struct iovec *parts,int nparts,int flush_big);
+size_t conn_out_pending(conn *c);
 void conn_append_frame(conn *c,int opcode,const char *data,size_t len);
 void conn_flush(conn *c);
 int conn_writev(conn *c,struct iovec *iov,int niov);

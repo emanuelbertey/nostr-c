@@ -10,12 +10,13 @@ typedef struct nostrc_relay nostrc_relay;
 /* Pipeline thread counts; 0 in a field = default from
  * cores. Also settable via NOSTRC_*_THREADS env vars or
  * relay.toml keys (net_threads, verify_threads,
- * write_threads, query_threads). */
+ * write_threads, query_threads, fanout_threads). */
 typedef struct {
   int net_threads;    /* epoll/WSAPoll/kqueue loops */
   int verify_threads; /* EVENT parse + signature verify */
   int write_threads;  /* group-commit store + fanout */
   int query_threads;  /* REQ/COUNT/NEG + JSON assembly */
+  int fanout_threads; /* subscription delivery append */
 } nostrc_threads;
 /* Open a relay on data_dir (created if needed), listen on port.
  * Returns NULL on failure. */
