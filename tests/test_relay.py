@@ -110,8 +110,9 @@ class WS:
 def main():
     port = 17931
     datadir = tempfile.mkdtemp(prefix='nostrc-it-')
+    env = dict(os.environ, NOSTRC_URL='wss://relay.example:8443')
     proc = subprocess.Popen([os.environ.get('NOSTRC_BIN','./build/nostrc'), str(port), datadir],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
     checks = 0
     def check(cond, name):
         nonlocal checks
@@ -137,6 +138,31 @@ def main():
         ws = WS(port)
         ws.send(['REQ', 'warm', {'limit': 0}]); ws.recv(); ws.send(['CLOSE', 'warm'])
         check(ws.challenge, 'AUTH challenge on connect (NIP-42)')
+        # Complete handshake, auditor style: relay tag is the
+        # connection URL, with or without the public port.
+        # Fresh connection so later unauthenticated checks on
+        # ws stay unauthenticated.
+        wa = WS(port)
+        wa.send(['COUNT', 'c', {}]); wa.recv()
+        for relay in ('wss://relay.example:8443',
+                      'wss://relay.example:8443/',
+                      'wss://relay.example'):
+            ev = make_event(22242, '', [['relay', relay],
+                                        ['challenge', wa.challenge]])
+            wa.send(['AUTH', ev]); r = wa.recv()
+            check(r[0] == 'OK' and r[2] is True,
+                  f'AUTH handshake accepted: {relay}')
+        ev = make_event(22242, '', [['relay', 'wss://other.example'],
+                                    ['challenge', wa.challenge]])
+        wa.send(['AUTH', ev]); r = wa.recv()
+        check(r[0] == 'OK' and r[2] is False,
+              'AUTH wrong relay rejected')
+        ev = make_event(22242, '', [['relay', 'wss://relay.example:8443'],
+                                    ['challenge', 'INVALID']])
+        wa.send(['AUTH', ev]); r = wa.recv()
+        check(r[0] == 'OK' and r[2] is False,
+              'AUTH wrong challenge rejected')
+        wa.sock.close()
         e1 = make_event(1, 'hola', [['t', 'bitcoin']])
         ws.send(['EVENT', e1])
         r = ws.recv(); check(r[0] == 'OK' and r[2] is True, 'EVENT kind1 OK')

@@ -1210,13 +1210,18 @@ static void handle_neg_close(conn *c,yyjson_val *arr){
   free(subid);
 }
 
-/* Host[:port] equality ignoring scheme and trailing
- * slash/path: wss://host:8443 == ws://host:8443/. */
+/* Host equality ignoring scheme and trailing slash/path.
+ * Ports must agree when both sides state a non-default
+ * one; a missing/default port matches any stated port,
+ * because clients behind a non-standard public port
+ * (wss://host:8443) often sign the relay tag without it
+ * (wss://host) and the host is what identifies the relay.
+ * A different host never matches. */
 static int relay_url_matches(const char *a,const char *b){
   const char *ha=strstr(a,"://"),*hb=strstr(b,"://");
   if(!ha||!hb) return 0;
   ha+=3; hb+=3;
-  size_t la=strcspn(ha,"/"),lb=strcspn(hb,"/");
+  size_t la=strcspn(ha,"/:"),lb=strcspn(hb,"/:");
   if(la!=lb) return 0;
   for(size_t i=0;i<la;i++){
     int ca=ha[i],cb=hb[i];
@@ -1224,6 +1229,11 @@ static int relay_url_matches(const char *a,const char *b){
     if(cb>='A'&&cb<='Z') cb+=32;
     if(ca!=cb) return 0;
   }
+  long pa=-1,pb=-1;
+  if(ha[la]==':') pa=strtol(ha+la+1,NULL,10);
+  if(hb[lb]==':') pb=strtol(hb+lb+1,NULL,10);
+  if(pa>0&&pb>0&&pa!=pb&&pa!=80&&pa!=443&&pb!=80&&pb!=443)
+    return 0;
   return 1;
 }
 
