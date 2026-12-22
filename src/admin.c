@@ -757,3 +757,37 @@ int admin_rpc(const char *method, yyjson_val *params, buf *reply){
   }
   return reply_err(reply, "unsupported method");
 }
+
+void admin_console_ban(const char *pubhex, const char *reason){
+  pthread_mutex_lock(&mu);
+  add_entry("banpubkey", pubhex, reason ? reason : "console");
+  remove_entry("allowpubkey", pubhex);
+  save_locked();
+  pthread_mutex_unlock(&mu);
+}
+int admin_console_unban(const char *pubhex){
+  pthread_mutex_lock(&mu);
+  int was = has_entry("banpubkey", pubhex);
+  remove_entry("banpubkey", pubhex);
+  save_locked();
+  pthread_mutex_unlock(&mu);
+  return was;
+}
+int admin_console_is_banned(const char *pubhex){
+  pthread_mutex_lock(&mu);
+  int b = has_entry("banpubkey", pubhex);
+  pthread_mutex_unlock(&mu);
+  return b;
+}
+char *admin_console_ban_list(void){
+  buf out; buf_init(&out);
+  pthread_mutex_lock(&mu);
+  for(size_t i = 0; i < n_entries; i++)
+    if(!strcmp(entries[i].type, "banpubkey")){
+      buf_adds(&out, entries[i].key); buf_addc(&out, '\t');
+      buf_adds(&out, entries[i].reason); buf_addc(&out, '\n');
+    }
+  pthread_mutex_unlock(&mu);
+  buf_addc(&out, 0);
+  return out.p;
+}

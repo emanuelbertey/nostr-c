@@ -47,5 +47,11 @@ int admin_claim_valid(const char *claim);
  * JSON array from the request (may be NULL). Fills reply
  * with the {"result":...,"error":...} body and returns
  * the HTTP status (200, or 400 for bad params/method). */
+/* Console (operator) ban list access, same state as RPC. */
+void admin_console_ban(const char *pubhex, const char *reason);
+int admin_console_unban(const char *pubhex);
+int admin_console_is_banned(const char *pubhex);
+/* Malloc'd "pubhex\treason\n" lines, caller frees. */
+char *admin_console_ban_list(void);
 int admin_rpc(const char *method, yyjson_val *params, buf *reply);
 #endif

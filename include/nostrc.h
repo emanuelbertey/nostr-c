@@ -79,6 +79,14 @@ int nostrc_serve(nostrc_relay *r);
 void nostrc_stop(nostrc_relay *r);
 void nostrc_close(nostrc_relay *r);
 long nostrc_event_count(nostrc_relay *r);
+/* Operator console: run one command line (help, clear,
+ * ip_list, nip_list, stats [n], npub_stats [n], ban_list,
+ * ban <id|npub|hex> [reason], unban <id|npub|hex>) against
+ * the running relay and write the reply text (NUL-terminated,
+ * truncated to out_cap) into out. Returns bytes written
+ * excluding the NUL. Safe from another thread while serving. */
+int nostrc_console_command(nostrc_relay *r, const char *line,
+                           char *out, int out_cap);
 #ifdef __cplusplus
 }
 #endif
