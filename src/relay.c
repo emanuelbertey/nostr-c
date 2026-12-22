@@ -405,8 +405,12 @@ static void prepare_event(job *j){
   if(j->len>262144){
     /* NIP-11 max_message_length: OK false with the id
      * when extractable, never a silent drop/close. */
-    const char *p=strstr(j->msg,"\"id\":\"");
-    if(p&&!hex_decode(p+6,64,j->ev.id,32)) j->ev_valid=1;
+    const char *p=strstr(j->msg,"\"id\"");
+    if(p){
+      p+=4;
+      while(*p==' '||*p=='\t'||*p==':'||*p=='\n'||*p=='\r') p++;
+      if(*p=='"'&&!hex_decode(p+1,64,j->ev.id,32)) j->ev_valid=1;
+    }
     j->action=j->ev_valid?ACT_REJECT:ACT_NOTICE;
     snprintf(j->reason,sizeof j->reason,
              "invalid: message exceeds max_message_length "
@@ -504,6 +508,11 @@ static void prepare_event(job *j){
      * whose conditions do not hold rejects the event. */
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
+  } else if(j->ev.ntags>2000){
+    /* Advertised in NIP-11 limitation max_event_tags. */
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: too many tags, max 2000 (NIP-11)");
   } else if(pow_validate(&j->ev,&kind_reason)){
     /* NIP-13: below the relay minimum (when one is set). */
     j->action=ACT_REJECT;
@@ -915,6 +924,13 @@ static void handle_req(conn *c,yyjson_val *arr){
   yyjson_val *idv=yyjson_arr_get(arr,1);
   if(!yyjson_is_str(idv)){ send_notice(c,"invalid: subscription id"); return; }
   char *subid=xstrndup(yyjson_get_str(idv),yyjson_get_len(idv));
+  if(yyjson_get_len(idv)>64){
+    /* Advertised in NIP-11 limitation max_subid_length. */
+    send_closed(c,subid,"invalid: subscription id too long, "
+                "max 64 (NIP-11)");
+    free(subid);
+    return;
+  }
   filter *filters=NULL; int nfilters=0;
   int prc=parse_filters(arr,2,&filters,&nfilters);
   if(prc){
