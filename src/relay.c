@@ -402,6 +402,17 @@ void *relay_fanout_loop(void *arg){
  * This is the CPU-heavy stage (Schnorr ~68 us/event here);
  * it runs parallel across connections. */
 static void prepare_event(job *j){
+  if(j->len>262144){
+    /* NIP-11 max_message_length: OK false with the id
+     * when extractable, never a silent drop/close. */
+    const char *p=strstr(j->msg,"\"id\":\"");
+    if(p&&!hex_decode(p+6,64,j->ev.id,32)) j->ev_valid=1;
+    j->action=j->ev_valid?ACT_REJECT:ACT_NOTICE;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: message exceeds max_message_length "
+             "262144 (NIP-11)");
+    return;
+  }
   yyjson_doc *doc=yyjson_read(j->msg,j->len,0);
   if(!doc){ j->action=ACT_NOTICE; snprintf(j->reason,sizeof j->reason,"invalid: bad JSON"); return; }
   yyjson_val *root=yyjson_doc_get_root(doc);
@@ -497,6 +508,13 @@ static void prepare_event(job *j){
     /* NIP-13: below the relay minimum (when one is set). */
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"%s",kind_reason);
+  } else if(j->ev.created<(int64_t)time(NULL)-315360000||
+            j->ev.created>(int64_t)time(NULL)+900){
+    /* Advertised in NIP-11 limitation (offsets, seconds). */
+    j->action=ACT_REJECT;
+    snprintf(j->reason,sizeof j->reason,
+             "invalid: created_at outside relay bounds "
+             "(NIP-11)");
   } else if(event_verify_sig(&j->ev)){
     j->action=ACT_REJECT;
     snprintf(j->reason,sizeof j->reason,"invalid: bad id or signature");
@@ -905,6 +923,21 @@ static void handle_req(conn *c,yyjson_val *arr){
     free(subid);
     return;
   }
+  /* NIP-11 max_subscriptions: excess new sub gets
+   * CLOSED, replacing an existing id still works. */
+  {
+    int nsubs=0,exists=0;
+    for(sub *x=c->subs;x;x=x->next_conn){
+      nsubs++; if(!strcmp(x->id,subid)) exists=1;
+    }
+    if(!exists&&nsubs>=200){
+      send_closed(c,subid,"rate-limited: too many "
+                  "subscriptions, max 200 (NIP-11)");
+      for(int i=0;i<nfilters;i++) filter_free(&filters[i]);
+      free(filters); free(subid);
+      return;
+    }
+  }
   /* Private kinds only, unauthenticated: challenge +
    * CLOSED auth-required. Mixed public+private is
    * served its public part with an AUTH challenge and
@@ -1177,6 +1210,23 @@ static void handle_neg_close(conn *c,yyjson_val *arr){
   free(subid);
 }
 
+/* Host[:port] equality ignoring scheme and trailing
+ * slash/path: wss://host:8443 == ws://host:8443/. */
+static int relay_url_matches(const char *a,const char *b){
+  const char *ha=strstr(a,"://"),*hb=strstr(b,"://");
+  if(!ha||!hb) return 0;
+  ha+=3; hb+=3;
+  size_t la=strcspn(ha,"/"),lb=strcspn(hb,"/");
+  if(la!=lb) return 0;
+  for(size_t i=0;i<la;i++){
+    int ca=ha[i],cb=hb[i];
+    if(ca>='A'&&ca<='Z') ca+=32;
+    if(cb>='A'&&cb<='Z') cb+=32;
+    if(ca!=cb) return 0;
+  }
+  return 1;
+}
+
 /* ---- AUTH (NIP-42) ---- */
 static void handle_auth(conn *c,yyjson_val *arr){
   yyjson_val *obj=yyjson_arr_get(arr,1);
@@ -1199,6 +1249,13 @@ static void handle_auth(conn *c,yyjson_val *arr){
           (strncmp(event_tag_value(&ev,"relay"),"ws://",5)&&
            strncmp(event_tag_value(&ev,"relay"),"wss://",6)))
     reason="invalid: AUTH needs a ws/wss relay tag (NIP-42)";
+  else if((options_public_url()||getenv("NOSTRC_URL"))&&
+          !relay_url_matches(event_tag_value(&ev,"relay"),
+                             options_public_url()?
+                               options_public_url():
+                               getenv("NOSTRC_URL")))
+    reason="invalid: AUTH relay tag is not this relay "
+           "(NIP-42)";
   else if(now-ev.created>600||ev.created-now>600)
     reason="invalid: AUTH event is not recent (NIP-42)";
   else if(event_verify(obj,&ev))

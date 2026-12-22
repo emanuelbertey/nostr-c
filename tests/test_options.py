@@ -237,21 +237,18 @@ def main():
     try:
         info = relay.info
         check(info['name'] == 'nostr+c', 'default NIP-11 name')
-        check('contact' not in info, 'no contact by default')
+        check(info.get('contact') == '', 'empty contact by default')
         check(info['limitation']['min_pow_difficulty'] == 0,
               'no min_pow by default')
         ws = WS(PORT)
         app = make_event(user_sk, 30078, 'gated', [['d', 'opts']])
         ws.send(['EVENT', app])
         r = ws.recv()
-        check(r[0] == 'AUTH', 'private publish asks AUTH')
-        r = ws.recv()
+        check(ws.challenge, 'AUTH challenge on connect')
         check(r[2] is False and
               r[3].startswith('auth-required:'),
               'private publish rejected unauthenticated')
         ws.send(['REQ', 'p1', {'kinds': [30078]}])
-        r = ws.recv()
-        check(r[0] == 'AUTH', 'private REQ asks AUTH')
         r = ws.recv()
         check(r[0] == 'CLOSED' and
               r[2].startswith('auth-required:'),

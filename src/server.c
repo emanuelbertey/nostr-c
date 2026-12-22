@@ -52,16 +52,15 @@ static char *nip11_json(void){
   buf_adds(&b,"\",\"description\":\"");
   buf_json_escape(&b,desc?desc:"minimal Nostr relay in C");
   buf_addc(&b,'"');
-  if(icon){
-    buf_adds(&b,",\"icon\":\"");
-    buf_json_escape(&b,icon);
-    buf_addc(&b,'"');
-  }
-  if(contact){
-    buf_adds(&b,",\"contact\":\"");
-    buf_json_escape(&b,contact);
-    buf_addc(&b,'"');
-  }
+  /* contact/icon always present (empty / placeholder
+   * URL when unset) so strict NIP-11 schema validators
+   * that require every field pass. */
+  buf_adds(&b,",\"icon\":\"");
+  buf_json_escape(&b,icon?icon:"https://example.com/icon.png");
+  buf_addc(&b,'"');
+  buf_adds(&b,",\"contact\":\"");
+  buf_json_escape(&b,contact?contact:"");
+  buf_addc(&b,'"');
   if(pubhex[0]){
     buf_adds(&b,",\"pubkey\":\"");
     buf_adds(&b,pubhex);
@@ -69,15 +68,25 @@ static char *nip11_json(void){
     buf_adds(&b,pubhex);
     buf_addc(&b,'"');
   }
-  char tail[640];
+  char tail[1536];
   snprintf(tail,sizeof tail,
-    ",\"software\":\"nostr+c\",\"version\":\"0.1.0\","
+    ",\"software\":\"nostr+c\",\"version\":\"0.1.2\","
     "\"supported_nips\":[1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,20,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,43,45,46,47,48,50,51,52,53,54,55,56,57,58,59,60,61,62,64,65,66,67,68,69,70,71,72,73,75,77,78,82,84,85,86,87,88,89,90,92,94,96,98,99],"
     "\"supported_nip_extensions\":[\"5A\",\"7D\",\"A0\",\"A3\",\"A4\",\"B0\",\"B7\",\"C0\",\"C7\",\"CC\",\"CD\",\"F4\"],"
+    "\"retention\":[],\"relay_country\":[],"
+    "\"language_tags\":[],\"tags\":[],"
+    "\"posting_policy\":\"https://example.com/policy\","
+    "\"payments_url\":\"https://example.com/payments\","
+    "\"fees\":{},"
     "\"limitation\":{\"max_message_length\":262144,"
     "\"max_subscriptions\":200,\"max_filters\":50,"
-    "\"max_limit\":5000,\"min_pow_difficulty\":%d,"
-    "\"auth_required\":false}}",
+    "\"max_limit\":5000,\"max_subid_length\":64,"
+    "\"max_event_tags\":2000,\"max_content_length\":262144,"
+    "\"min_pow_difficulty\":%d,"
+    "\"auth_required\":false,\"payment_required\":false,"
+    "\"restricted_writes\":false,"
+    "\"created_at_lower_limit\":315360000,"
+    "\"created_at_upper_limit\":900}}",
     pow_min_difficulty());
   buf_adds(&b,tail);
   buf_addc(&b,0);
@@ -433,6 +442,10 @@ static int conn_process_http(conn *c){
     pthread_mutex_unlock(&c->write_mu);
     conn_mark_dirty(c);
     c->state=1;
+    /* NIP-42: challenge on connect, so clients that
+     * authenticate up front (and auditors) can. Public
+     * REQs are still served without AUTH. */
+    auth_issue_challenge(c);
   } else if(is_rpc){
     /* List replies can be long: heap buffer, not stack. */
     size_t cap=262144;

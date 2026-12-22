@@ -73,6 +73,7 @@ class WS:
             resp += self.sock.recv(4096)
         assert b'101' in resp.split(b'\r\n')[0], resp
         self.buf = resp.split(b'\r\n\r\n', 1)[1]
+        self.challenge = None
     def send(self, obj):
         data = json.dumps(obj).encode()
         mask = os.urandom(4)
@@ -100,7 +101,11 @@ class WS:
             payload = self._read(ln) if ln else b''
             if opcode == 9: continue
             if opcode == 8: raise ConnectionError('close frame')
-            return json.loads(payload)
+            msg = json.loads(payload)
+            if msg[0] == 'AUTH':  # challenge on connect (NIP-42)
+                self.challenge = msg[1]
+                continue
+            return msg
 
 def main():
     port = 17931
@@ -130,6 +135,8 @@ def main():
                'CC','CD','F4'],
               'NIP-11 declares the lettered extensions')
         ws = WS(port)
+        ws.send(['REQ', 'warm', {'limit': 0}]); ws.recv(); ws.send(['CLOSE', 'warm'])
+        check(ws.challenge, 'AUTH challenge on connect (NIP-42)')
         e1 = make_event(1, 'hola', [['t', 'bitcoin']])
         ws.send(['EVENT', e1])
         r = ws.recv(); check(r[0] == 'OK' and r[2] is True, 'EVENT kind1 OK')
@@ -174,7 +181,6 @@ def main():
         # protected (NIP-70)
         ep = make_event(1, 'protegido', [['-']])
         ws.send(['EVENT', ep])
-        r = ws.recv(); check(r[0] == 'AUTH', 'protected asks AUTH')
         r = ws.recv()
         check(r[2] is False and r[3].startswith('auth-required:'),
               'protected rejected unauthenticated')

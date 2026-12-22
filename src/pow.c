@@ -51,11 +51,11 @@ static int parse_committed(const char *s){
 
 int pow_validate(const event *ev, const char **reason){
   int min = pow_min_difficulty();
-  if(min <= 0) return 0;
   const tagv *nonce = NULL;
   for(int i = 0; i < ev->ntags; i++)
     if(!strcmp(ev->tags[i].name, "nonce")){ nonce = &ev->tags[i]; break; }
   if(!nonce || nonce->nelems < 3){
+    if(min <= 0) return 0;
     *reason = "pow: missing nonce tag with committed "
               "difficulty (NIP-13)";
     return -1;
