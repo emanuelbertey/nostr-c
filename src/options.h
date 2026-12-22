@@ -36,4 +36,5 @@ int options_min_pow(void);
 /* 1 (default) gates private kinds behind NIP-42 AUTH;
  * 0 serves and accepts them without AUTH. */
 int options_private_events(void);
+int options_dev_mode(void);
 #endif

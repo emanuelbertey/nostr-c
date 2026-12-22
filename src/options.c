@@ -9,6 +9,7 @@
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int present;
 static int private_events = 1;
+static int dev_mode = 0;
 static int min_pow;
 static char *identity_key_hex, *public_url, *admins_csv;
 static char *name, *description, *icon_url, *contact;
@@ -61,6 +62,7 @@ int options_apply(const nostrc_options *options){
   name = description = icon_url = contact = NULL;
   present = options != NULL;
   private_events = 1;
+  dev_mode = 0;
   min_pow = 0;
   if(options){
     identity_key_hex = dup_or_null(options->identity_key_hex);
@@ -74,6 +76,7 @@ int options_apply(const nostrc_options *options){
     if(min_pow < 0) min_pow = 0;
     if(min_pow > 256) min_pow = 256;
     private_events = options->private_events ? 1 : 0;
+    dev_mode = options->dev_mode ? 1 : 0;
   }
   pthread_mutex_unlock(&mu);
   return 0;
@@ -91,3 +94,5 @@ const char *options_icon_url(void){ return icon_url; }
 const char *options_contact(void){ return contact; }
 int options_min_pow(void){ return min_pow; }
 int options_private_events(void){ return private_events; }
+
+int options_dev_mode(void){ return dev_mode; }

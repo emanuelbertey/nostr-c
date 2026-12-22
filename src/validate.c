@@ -4,6 +4,7 @@
  * meet broken events they cannot use. Each rule here is the
  * shape the corresponding NIP defines for its kind/tags. */
 #include "validate.h"
+#include "options.h"
 #include "hex.h"
 #include <stdlib.h>
 #include <string.h>
@@ -533,7 +534,7 @@ int validate_kinds(const event *ev,const char **reason){
   case 1059: case 21059: /* NIP-59 gift wrap */
     if(count_tag(ev,"p")!=1||!is_hex64_str(p->value))
       FAIL("invalid: gift wrap needs exactly one p tag (NIP-59)");
-    if(!is_nip44_payload(ev->content))
+    if(!options_dev_mode()&&!is_nip44_payload(ev->content))
       FAIL("invalid: gift wrap content is not a NIP-44 "
            "payload (NIP-59)");
     return 0;

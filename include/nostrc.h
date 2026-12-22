@@ -35,6 +35,7 @@ typedef struct {
   const char *icon_url;
   const char *contact;
   int private_events;           /* 1 gate private kinds (default), 0 serve without AUTH */
+  int dev_mode;                 /* 1: store gift wraps whose content is not a NIP-44 payload (benchmarks) */
 } nostrc_options;
 /* identity_key_hex: relay secret key, hex64; NULL uses
  * NOSTRC_RELAY_KEY, else <data_dir>/relay.key. It is
